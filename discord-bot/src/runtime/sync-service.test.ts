@@ -2,10 +2,15 @@ import { DurableDelivery } from "./durable-delivery"
 import assert from "node:assert/strict"
 import test from "node:test"
 
+import {
+    boardConfig,
+    boardEvent,
+    boardPayload,
+} from "../events/board-example.fixture"
 import { DiscordSyncService, interactiveFlushDelay } from "./sync-service"
-import { boardConfig } from "../events/board-example.fixture"
+import type { EventSyncContext, EventSyncIndex } from "../types"
+import type { GuildRuntimeData } from "./guild-cache"
 import { ConvexReactClient } from "convex/react"
-import type { EventSyncIndex } from "../types"
 import type { Client } from "discord.js"
 
 test("interactive sync flushes immediately when the bot is idle", () => {
@@ -260,4 +265,146 @@ test("failed or stopped main-process work rejects the durable acknowledgment", a
     const stopped = assert.rejects(queued, /stopped before dispatch/)
     await service.stop()
     await stopped
+})
+
+test("thread sync failure does not block either reminder or acknowledge failed publication work", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const { service, control } = flushHarness()
+    control.syncEvent = async () => {
+        throw new Error(
+            "Event resource creation uncertain; operator reconciliation required"
+        )
+    }
+    const attempted: string[] = []
+    const extra = service as unknown as {
+        runScheduledReminders(id: string, work: { kind: string }): Promise<void>
+    }
+    extra.runScheduledReminders = async (_id, work) => {
+        attempted.push(work.kind)
+        if (work.kind === "signup-reminder")
+            throw new Error("Recipient lookup failed")
+    }
+    const delivery = new DurableDelivery({
+        kind: "dispatch",
+        id: "dispatch",
+        token: "owner",
+    })
+    const enqueue = (kind: string) =>
+        service.enqueueScheduled(
+            "event",
+            kind,
+            delivery,
+            "2099-01-01T00:00:00Z"
+        )
+    const signup = assert.rejects(
+        enqueue("signup-reminder"),
+        /Recipient lookup failed/
+    )
+    const attendance = enqueue("attendance-reminder")
+    const publication = assert.rejects(
+        enqueue("refresh-announcement"),
+        /creation uncertain/
+    )
+    t.mock.timers.tick(1)
+    await Promise.all([signup, attendance, publication])
+    assert.deepEqual(attempted, ["signup-reminder", "attendance-reminder"])
+    await service.stop()
+})
+
+test("late attendance dispatches finish without fetching Discord or sending historical reminders", async () => {
+    // An empty Discord client makes any attempt to deliver a reminder fail.
+    const { service } = flushHarness()
+    const extra = service as unknown as {
+        loadEventSyncContext(id: string): Promise<EventSyncContext>
+        guildCache: { get(id: string): GuildRuntimeData }
+        runScheduledReminders(id: string, work: { kind: string }): Promise<void>
+    }
+    const event = boardEvent({
+        status: "starting",
+        meetingStart: "2000-01-01T00:00:00Z",
+    })
+    extra.loadEventSyncContext = async () => ({
+        event,
+        roster: null,
+        syncState: null,
+        userDisplayNames: {},
+    })
+    extra.guildCache.get = () => ({ ...boardPayload(event), squadPresets: [] })
+    await extra.runScheduledReminders(event.id, { kind: "attendance-reminder" })
+    event.meetingStart = "invalid"
+    await extra.runScheduledReminders(event.id, { kind: "attendance-reminder" })
+    await service.stop()
+})
+
+test("failed publication remains blocked for started, concluded, missing or invalid events", async (t) => {
+    const now = new Date("2026-11-29T18:30:00Z").getTime()
+    t.mock.method(Date, "now", () => now)
+    const { service } = flushHarness()
+    const extra = service as unknown as {
+        loadEventSyncContext(id: string): Promise<EventSyncContext | null>
+        runScheduledReminders(
+            id: string,
+            work: { kind: string },
+            failedSync: { error: unknown }
+        ): Promise<void>
+    }
+    const error = new Error("Event resource creation uncertain")
+    for (const event of [
+        boardEvent({ meetingStart: "2026-11-29T18:29:59Z" }),
+        boardEvent({ meetingStart: "2026-11-29T18:30:00Z" }),
+        boardEvent({ meetingStart: "invalid" }),
+        boardEvent({
+            status: "concluded",
+            meetingStart: "2099-01-01T00:00:00Z",
+        }),
+        null,
+    ]) {
+        extra.loadEventSyncContext = async () =>
+            event
+                ? { event, roster: null, syncState: null, userDisplayNames: {} }
+                : null
+        for (const kind of ["signup-reminder", "attendance-reminder"])
+            await assert.rejects(
+                extra.runScheduledReminders("event", { kind }, { error }),
+                (caught: unknown) => caught === error
+            )
+    }
+    await service.stop()
+})
+
+test("existing upcoming events next week and later may bypass publication failure", async () => {
+    const { service } = flushHarness()
+    const extra = service as unknown as {
+        loadEventSyncContext(id: string): Promise<EventSyncContext>
+        guildCache: { get(id: string): undefined }
+        runScheduledReminders(
+            id: string,
+            work: { kind: string },
+            failedSync: { error: unknown }
+        ): Promise<void>
+    }
+    extra.guildCache.get = () => undefined
+    for (const days of [1, 7, 30]) {
+        const event = boardEvent({
+            meetingStart: new Date(Date.now() + days * 86400000).toISOString(),
+        })
+        extra.loadEventSyncContext = async () => ({
+            event,
+            roster: null,
+            syncState: null,
+            userDisplayNames: {},
+        })
+        // Reaching the normal configuration check proves the old event is
+        // admitted without treating its failed publication as a prerequisite.
+        for (const kind of ["signup-reminder", "attendance-reminder"])
+            await assert.rejects(
+                extra.runScheduledReminders(
+                    event.id,
+                    { kind },
+                    { error: new Error("Publication blocked") }
+                ),
+                /Guild configuration is not loaded/
+            )
+    }
+    await service.stop()
 })
