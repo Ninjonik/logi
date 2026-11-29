@@ -369,6 +369,8 @@ export class DiscordSyncService {
                 }
                 const calendarGuildIds = new Set<string>()
                 for (const eventId of eventIds) {
+                    let syncError: unknown
+                    let syncFailed = false
                     try {
                         const calendarGuildId = await this.syncEvent(
                             eventId,
@@ -379,16 +381,11 @@ export class DiscordSyncService {
                             queuedSignupReminderEventIdsForCycle.has(eventId),
                             scheduledForCycle.has(eventId)
                         )
-                        for (const work of scheduledForCycle.get(eventId) ??
-                            []) {
-                            await this.runScheduledReminders(eventId, work)
-                            work.resolve()
-                        }
                         if (calendarGuildId)
                             calendarGuildIds.add(calendarGuildId)
                     } catch (error) {
-                        for (const work of scheduledForCycle.get(eventId) ?? [])
-                            work.reject(error)
+                        syncFailed = true
+                        syncError = error
                         logError(
                             "sync-service",
                             "Discord bot queued event sync failed",
@@ -397,6 +394,28 @@ export class DiscordSyncService {
                                 error,
                             }
                         )
+                    }
+                    // Reminder eligibility comes from fresh event/roster reads,
+                    // not from successful announcement or thread publication.
+                    for (const work of scheduledForCycle.get(eventId) ?? []) {
+                        if (
+                            syncFailed &&
+                            work.kind !== "signup-reminder" &&
+                            work.kind !== "attendance-reminder"
+                        ) {
+                            work.reject(syncError)
+                            continue
+                        }
+                        try {
+                            await this.runScheduledReminders(
+                                eventId,
+                                work,
+                                syncFailed ? { error: syncError } : undefined
+                            )
+                            work.resolve()
+                        } catch (error) {
+                            work.reject(error)
+                        }
                     }
                 }
                 // One changed event used to reload the entire guild calendar. Batch
@@ -583,8 +602,21 @@ export class DiscordSyncService {
         }
     }
 
-    private async runScheduledReminders(eventId: string, work: ScheduledWork) {
+    private async runScheduledReminders(
+        eventId: string,
+        work: ScheduledWork,
+        failedSync?: { error: unknown }
+    ) {
         const context = await this.loadEventSyncContext(eventId)
+        // Only upcoming events may bypass a failed publication. Preserve the
+        // existing blocked dispatches for events whose meeting already began.
+        if (
+            failedSync &&
+            (!context ||
+                context.event.status === "concluded" ||
+                !(Date.parse(context.event.meetingStart) > Date.now()))
+        )
+            throw failedSync.error
         if (!context) return
         const runtime = this.guildCache.get(context.event.guildId)
         if (!runtime?.config)
@@ -603,6 +635,11 @@ export class DiscordSyncService {
             )
         }
         if (work.kind === "attendance-reminder") {
+            // Retried dispatches must not send historical reminders after the
+            // meeting has started, even when event publication is still stuck.
+            const meetingStart = Date.parse(context.event.meetingStart)
+            if (!Number.isFinite(meetingStart) || Date.now() >= meetingStart)
+                return
             await processAttendanceReminders(
                 this.client,
                 this.queuedEventIds,

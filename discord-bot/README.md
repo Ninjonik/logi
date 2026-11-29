@@ -278,6 +278,20 @@ and permission checks are unchanged; this is internal bot delivery behavior.
 
 ## Scheduled claim recovery
 
+Scheduled reminder dispatches run independently of event publication success.
+This applies to both new and existing events whose meeting is still in the
+future, with no upper limit on how far ahead they are scheduled. Failed
+publication dispatches for already-started events retain their previous blocked
+behavior; this change does not reconcile or replay those events.
+An announcement or discussion-thread failure keeps publication dispatches
+retryable, but does not prevent signup or attendance delivery. Each reminder
+dispatch settles independently, retaining its own failure and delivery receipts.
+Attendance dispatches that resume at or after the meeting start finish without
+sending historical reminders. This does not reconcile legacy event resources or
+recreate uncertain threads.
+This changes bot delivery orchestration only; dashboard and `/api/v1` reminder
+requests retain their existing contracts and eligibility rules.
+
 The fallback worker recovers expired claims every minute, using an expiry index
 and one bounded page of obsolete-row cleanup. Upgraded claims use an attempt
 version: stale workers cannot complete or release a newer attempt. The admitted

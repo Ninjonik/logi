@@ -539,6 +539,17 @@ the clan again.
 
 ### Interrupted bot delivery
 
+Scheduled signup and attendance reminders continue even when an announcement or
+discussion-thread sync fails. This applies to existing upcoming events as well
+as newly created events,
+including events scheduled next week or further ahead. Already-started events
+do not bypass a failed publication or replay their blocked reminders. Each run
+still checks current eligibility and keeps its own delivery receipts. Retried
+attendance jobs stop sending when the
+meeting begins; they do not send historical reminders after that deadline.
+An uncertain discussion thread still requires operator reconciliation before
+Logi creates a replacement.
+
 The updated bot remembers delivery progress for manual reminders, roster-change
 notifications, signup reminders and attendance reminders. After a restart it skips
 confirmed sends and continues recipients it has not attempted, while rechecking
