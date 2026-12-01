@@ -2,6 +2,7 @@ import { runScheduledBatch, type ScheduledClaim } from "./scheduled-batch"
 import { TaskOwner, startOwnedInterval } from "./task-owner"
 import { parentPort } from "node:worker_threads"
 import { shutdownConvexClient } from "../convex"
+import { WorkQueue } from "./work-queue"
 
 import { createRecurrenceGate } from "./recurrence-cadence"
 import { convex, references } from "../convex"
@@ -22,6 +23,7 @@ if (!parentPort) {
 const workerPort = parentPort
 
 const tasks = new TaskOwner()
+const maintenance = new WorkQueue({ concurrency: 1 })
 let isRunningTick = false
 let recoveryCursor: string | null = null
 
@@ -60,6 +62,10 @@ async function generateRecurringEvents() {
 }
 
 async function runTick() {
+    return maintenance.run("schedule-maintenance", runOwnedTick)
+}
+
+async function runOwnedTick() {
     if (isRunningTick) {
         return
     }
@@ -178,7 +184,7 @@ const stopPoll = startOwnedInterval(
 )
 workerPort.on("message", (message: { type?: string }) => {
     if (message.type !== "stop") return
-    void Promise.all([stopPoll(), tasks.stop()])
+    void Promise.all([stopPoll(), maintenance.stop(), tasks.stop()])
         .then(async () => {
             await shutdownConvexClient()
             workerPort.close()

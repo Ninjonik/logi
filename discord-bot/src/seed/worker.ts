@@ -1,3 +1,4 @@
+import { WorkQueue, runWorkBatch } from "../runtime/work-queue"
 import type { Client, MessageCreateOptions } from "discord.js"
 import { startOwnedInterval } from "../runtime/task-owner"
 import { makeFunctionReference } from "convex/server"
@@ -408,50 +409,57 @@ export function seedWorkerPorts(client: Client): SeedWorkerPorts {
 }
 
 let shared: { ports: SeedWorkerPorts; memory: SeedWorkerMemory } | null = null
-const running = new Set<string>()
+let work: WorkQueue | undefined
 
-/** One pass over one clan now (after a button); waits for a pass in progress. */
+/** Button and poll use the same guild key; never abandon an in-flight seed pass. */
 export async function refreshSeedGuild(guildId: string) {
-    if (!shared) return { calls: new Map<string, string | null>() }
-    for (let i = 0; running.has(guildId) && i < 40; i++)
-        await new Promise((resolve) => setTimeout(resolve, 250))
-    running.add(guildId)
-    try {
-        return await runSeedGuild(guildId, shared.ports, shared.memory, {
-            force: true,
-        })
-    } finally {
-        running.delete(guildId)
-    }
+    const runtime = shared
+    if (!runtime || !work) return { calls: new Map<string, string | null>() }
+    return work.run(
+        guildId,
+        () =>
+            runSeedGuild(guildId, runtime.ports, runtime.memory, {
+                force: true,
+            }),
+        1
+    )
 }
 
 export function startSeedWorker(client: Client) {
-    shared = { ports: seedWorkerPorts(client), memory: new Map() }
-    let ticking = false
-    const tick = async () => {
-        if (ticking || !shared) return
-        ticking = true
-        try {
-            for (const guild of client.guilds.cache.values()) {
-                if (running.has(guild.id)) continue
-                running.add(guild.id)
-                try {
-                    await runSeedGuild(guild.id, shared.ports, shared.memory)
-                } catch (error) {
-                    // One clan's failure never blocks the others.
-                    logWarn("seed", "Seed pass failed", {
-                        guildId: guild.id,
-                        error,
-                    })
-                } finally {
-                    running.delete(guild.id)
+    const runtime = { ports: seedWorkerPorts(client), memory: new Map() }
+    shared = runtime
+    const queue = new WorkQueue({ concurrency: 2 })
+    work = queue
+    const stopPoll = startOwnedInterval(
+        async () => {
+            await runWorkBatch(
+                queue,
+                [...client.guilds.cache.values()],
+                (guild) => guild.id,
+                async (guild) => {
+                    try {
+                        await runSeedGuild(
+                            guild.id,
+                            runtime.ports,
+                            runtime.memory
+                        )
+                    } catch (error) {
+                        logWarn("seed", "Seed pass failed", {
+                            guildId: guild.id,
+                            error,
+                        })
+                    }
                 }
-            }
-        } finally {
-            ticking = false
-        }
-    }
-    return startOwnedInterval(tick, TICK_MS, (error) =>
-        console.warn("[seed/worker.ts] Worker pass failed", error)
+            )
+        },
+        TICK_MS,
+        (error) => console.warn("[seed/worker.ts] Worker pass failed", error)
     )
+    return async () => {
+        if (work === queue) {
+            work = undefined
+            shared = null
+        }
+        await Promise.all([stopPoll(), queue.stop()])
+    }
 }

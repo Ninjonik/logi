@@ -32,6 +32,7 @@ The main stack is TypeScript (strict mode), React 19, Next.js, Convex, Discord.j
 - [discord-bot/README.md](./discord-bot/README.md) — bot configuration, responsibilities, and source layout
 - [Technical documentation](./docs/README.md) — current technical reference index
 - [Website integrations](./docs/integrations/website/README.md) — API, identity, membership, game data, and Discord contracts
+- [Discord scheduling](./docs/discord-work-scheduling.md) — complete feature coverage, admission, ownership, shutdown, and regression tests
 - [Self-hosted Convex](./docs/self-hosting.md) — Compose setup and operating configuration
 - [Discord message kit](./docs/superpowers/specs/discord-redesign/KIT.md) — shared message model, rendering, previews, and registry
 - [Discord panels API](./docs/superpowers/specs/discord-redesign/PANELS-API.md) — panel lifecycle, routes, worker, and join-page contract
@@ -261,6 +262,19 @@ Never read secret values merely to document or debug the repository, and never c
 ## Discord Bot Conventions
 
 Read [discord-bot/README.md](./discord-bot/README.md) before bot changes. Keep bot modules focused on Discord concerns: parsing events/interactions, synchronization scheduling, invoking Convex/shared logic, and rendering Discord output. Put cross-runtime signup, roster, attendance, event, or membership rules in shared domain/application modules.
+
+Every new bot entrypoint must use the shared scheduling infrastructure. Read
+[the scheduling contract and coverage ledger](./docs/discord-work-scheduling.md)
+and update its coverage table when adding a worker, gateway effect or feature.
+Use `WorkQueue.run` for commands with individual results and `enqueue` only for
+coalescible desired-state snapshots. Bound collection fan-out. Claim durable work
+after admission, preserve lease renewals and fencing, and share resource ownership
+between live and recovery callers. Reload authorization/state inside ownership.
+Use `awaitHumanInput` for collectors; never release ownership on a timeout while
+uncancelled side effects continue. Keep control-call reservations and initial
+interaction acknowledgment bypass intact. Register shutdown cleanup, cancel
+unstarted admission and drain actual I/O before closing clients. Test saturation,
+ordering, recovery and shutdown when changing these boundaries.
 
 Discord and network operations can be retried or delivered more than once. Preserve idempotency, cache consistency, rate-limit awareness, and clear error reporting. Avoid real Discord calls in unit tests.
 

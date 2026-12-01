@@ -1,5 +1,7 @@
 import { startConvexWorkSignal } from "./convex-work-signal"
+import { botResourceOwnership } from "./keyed-ownership"
 import { confirmedDmRefusal } from "./durable-delivery"
+import { WorkQueue, runWorkBatch } from "./work-queue"
 import { makeFunctionReference } from "convex/server"
 import { startOwnedInterval } from "./task-owner"
 import type { Client } from "discord.js"
@@ -81,6 +83,20 @@ export class MembershipEffects {
         mode: "send" | "reconcile",
         execute: () => Promise<{ id?: string } | void>,
         dm = false,
+        repair?: MembershipRepair
+    ): Promise<MembershipReceipt> {
+        const resource = repair
+            ? `thread:${this.operation.guildId}:${repair.threadId}`
+            : `membership:${this.operation.guildId}:${this.operation.key}:${key}`
+        return botResourceOwnership.run(resource, () =>
+            this.effectOwned(key, mode, execute, dm, repair)
+        )
+    }
+    private async effectOwned(
+        key: string,
+        mode: "send" | "reconcile",
+        execute: () => Promise<{ id?: string } | void>,
+        dm: boolean,
         repair?: MembershipRepair
     ): Promise<MembershipReceipt> {
         if (this.authorityLost)
@@ -205,130 +221,170 @@ export function startMembershipEffectRecovery(client: Client) {
             ),
             { secret: env.internalSecret, ...args }
         )
+    const work = new WorkQueue({ concurrency: 3 })
     let stopped = false
     const stop = startConvexWorkSignal(
         "membership-effect",
         async () => {
             // Sequential admission precedes the claim; no overlapping repair passes.
-            for (let i = 0; i < 10 && !stopped; i++) {
-                const row = (await call("claimRepair")) as {
-                    operationId: string
-                    key: string
-                    token: string
-                    guildId: string
-                    repair: MembershipRepair
-                    finishRequested: boolean
-                } | null
-                if (!row) break
-                let lost = false
-                const lease = async () => {
-                    if (
-                        lost ||
-                        !(await call("heartbeat", {
+            await runWorkBatch(
+                work,
+                [0, 1, 2],
+                (slot) => String(slot),
+                async () => {
+                    for (let i = 0; i < 10 && !stopped; i++) {
+                        const row = (await call("claimRepair")) as {
+                            operationId: string
+                            key: string
+                            token: string
+                            guildId: string
+                            repair: MembershipRepair
+                            finishRequested: boolean
+                        } | null
+                        if (!row) break
+                        let lost = false
+                        const lease = async () => {
+                            if (
+                                lost ||
+                                !(await call("heartbeat", {
+                                    operationId: row.operationId,
+                                    key: row.key,
+                                    token: row.token,
+                                }))
+                            ) {
+                                lost = true
+                                throw new Error("Membership repair lease lost")
+                            }
+                        }
+                        await lease()
+                        const stopHeartbeat = startOwnedInterval(
+                            lease,
+                            30_000,
+                            () => {
+                                lost = true
+                            },
+                            false
+                        )
+                        let state: "confirmed" | "retry" = "confirmed"
+                        try {
+                            await botResourceOwnership.run(
+                                `thread:${row.guildId}:${row.repair.threadId}`,
+                                async () => {
+                                    const guild = await client.guilds.fetch(
+                                        row.guildId
+                                    )
+                                    const thread = await guild.channels.fetch(
+                                        row.repair.threadId
+                                    )
+                                    if (!thread?.isThread())
+                                        throw new Error(
+                                            "Repair thread is unavailable"
+                                        )
+                                    if (
+                                        !client.user ||
+                                        thread.ownerId !== client.user.id
+                                    )
+                                        throw new Error(
+                                            "Repair thread is not owned by this bot"
+                                        )
+                                    const policy = (await convex.query(
+                                        makeFunctionReference<"query">(
+                                            "discordMembershipEffects:repairPolicy"
+                                        ),
+                                        {
+                                            secret: env.internalSecret,
+                                            operationId: row.operationId,
+                                            threadId: row.repair.threadId,
+                                        }
+                                    )) as {
+                                        creatorId: string
+                                        status: "open" | "closed"
+                                        expectedStatus: "open" | "closed"
+                                        supportRoleIds: string[]
+                                    }
+                                    if (policy.status !== policy.expectedStatus)
+                                        throw new Error(
+                                            "Repair superseded by a later lifecycle transition"
+                                        )
+                                    if (row.repair.action === "member") {
+                                        if (!row.repair.value)
+                                            throw new Error(
+                                                "Repair member missing"
+                                            )
+                                        const member =
+                                            await guild.members.fetch({
+                                                user: row.repair.value,
+                                                force: true,
+                                            })
+                                        if (
+                                            policy.status !== "open" ||
+                                            (member.id !== policy.creatorId &&
+                                                !policy.supportRoleIds.some(
+                                                    (id) =>
+                                                        member.roles.cache.has(
+                                                            id
+                                                        )
+                                                ))
+                                        )
+                                            throw new Error(
+                                                "Member no longer satisfies the thread invitation policy"
+                                            )
+                                        await lease()
+                                        await thread.members.add(
+                                            row.repair.value
+                                        )
+                                    } else if (row.repair.action === "rename") {
+                                        if (!row.repair.value)
+                                            throw new Error(
+                                                "Repair name missing"
+                                            )
+                                        await lease()
+                                        if (thread.name !== row.repair.value)
+                                            await thread.setName(
+                                                row.repair.value
+                                            )
+                                    } else if (row.repair.action === "lock") {
+                                        await lease()
+                                        if (!thread.locked)
+                                            await thread.setLocked(true)
+                                    } else {
+                                        await lease()
+                                        if (!thread.archived)
+                                            await thread.setArchived(true)
+                                    }
+                                }
+                            )
+                        } catch (error) {
+                            state = "retry"
+                            logWarn(
+                                "membership-recovery",
+                                "Desired-state repair failed",
+                                {
+                                    operationId: row.operationId,
+                                    key: row.key,
+                                    error,
+                                }
+                            )
+                        } finally {
+                            await stopHeartbeat()
+                        }
+                        if (lost)
+                            throw new Error(
+                                "Membership repair outcome requires reconciliation"
+                            )
+                        await call("finish", {
                             operationId: row.operationId,
                             key: row.key,
                             token: row.token,
-                        }))
-                    ) {
-                        lost = true
-                        throw new Error("Membership repair lease lost")
-                    }
-                }
-                await lease()
-                const stopHeartbeat = startOwnedInterval(
-                    lease,
-                    30_000,
-                    () => {
-                        lost = true
-                    },
-                    false
-                )
-                let state: "confirmed" | "retry" = "confirmed"
-                try {
-                    const guild = await client.guilds.fetch(row.guildId)
-                    const thread = await guild.channels.fetch(
-                        row.repair.threadId
-                    )
-                    if (!thread?.isThread())
-                        throw new Error("Repair thread is unavailable")
-                    if (!client.user || thread.ownerId !== client.user.id)
-                        throw new Error(
-                            "Repair thread is not owned by this bot"
-                        )
-                    const policy = (await convex.query(
-                        makeFunctionReference<"query">(
-                            "discordMembershipEffects:repairPolicy"
-                        ),
-                        {
-                            secret: env.internalSecret,
-                            operationId: row.operationId,
-                            threadId: row.repair.threadId,
-                        }
-                    )) as {
-                        creatorId: string
-                        status: "open" | "closed"
-                        expectedStatus: "open" | "closed"
-                        supportRoleIds: string[]
-                    }
-                    if (policy.status !== policy.expectedStatus)
-                        throw new Error(
-                            "Repair superseded by a later lifecycle transition"
-                        )
-                    if (row.repair.action === "member") {
-                        if (!row.repair.value)
-                            throw new Error("Repair member missing")
-                        const member = await guild.members.fetch({
-                            user: row.repair.value,
-                            force: true,
+                            state,
                         })
-                        if (
-                            policy.status !== "open" ||
-                            (member.id !== policy.creatorId &&
-                                !policy.supportRoleIds.some((id) =>
-                                    member.roles.cache.has(id)
-                                ))
-                        )
-                            throw new Error(
-                                "Member no longer satisfies the thread invitation policy"
-                            )
-                        await lease()
-                        await thread.members.add(row.repair.value)
-                    } else if (row.repair.action === "rename") {
-                        if (!row.repair.value)
-                            throw new Error("Repair name missing")
-                        await lease()
-                        if (thread.name !== row.repair.value)
-                            await thread.setName(row.repair.value)
-                    } else if (row.repair.action === "lock") {
-                        await lease()
-                        if (!thread.locked) await thread.setLocked(true)
-                    } else {
-                        await lease()
-                        if (!thread.archived) await thread.setArchived(true)
+                        if (state === "confirmed" && row.finishRequested)
+                            await call("complete", {
+                                operationId: row.operationId,
+                            })
                     }
-                } catch (error) {
-                    state = "retry"
-                    logWarn(
-                        "membership-recovery",
-                        "Desired-state repair failed",
-                        { operationId: row.operationId, key: row.key, error }
-                    )
-                } finally {
-                    await stopHeartbeat()
                 }
-                if (lost)
-                    throw new Error(
-                        "Membership repair outcome requires reconciliation"
-                    )
-                await call("finish", {
-                    operationId: row.operationId,
-                    key: row.key,
-                    token: row.token,
-                    state,
-                })
-                if (state === "confirmed" && row.finishRequested)
-                    await call("complete", { operationId: row.operationId })
-            }
+            )
         },
         (error) =>
             logWarn("membership-recovery", "Recovery pass failed", { error }),
@@ -336,6 +392,6 @@ export function startMembershipEffectRecovery(client: Client) {
     )
     return () => {
         stopped = true
-        return stop()
+        return Promise.all([stop(), work.stop()])
     }
 }

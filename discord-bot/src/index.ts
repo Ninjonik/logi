@@ -1,3 +1,12 @@
+import {
+    WorkQueue,
+    stopAllWorkQueues,
+    runWorkBatch,
+} from "./runtime/work-queue"
+import { stopVerifiedSteamWatches } from "./interactions/membership-steam-watch"
+import { botWorkBudget, stopHumanWaits } from "./runtime/work-budget"
+
+const gatewayWork = new WorkQueue({ concurrency: 3 })
 import { startMembershipWorkflowRecovery } from "./runtime/membership-workflows"
 import { registerMembershipInvalidationEvents } from "./sync/membership-events"
 import { startMembershipEffectRecovery } from "./runtime/membership-effects"
@@ -23,6 +32,7 @@ import {
     startCommandRegistration,
     stopCommandRegistration,
 } from "./commands/runtime"
+import { runInteraction, stopInteractionWork } from "./interactions/registry"
 import { RosterChangeRequestService } from "./rosters/roster-change-service"
 import { handlePreparedModalButton } from "./interactions/acknowledgement"
 import { MeetingAttendanceRequestService } from "./meeting-attendance"
@@ -30,7 +40,6 @@ import { ManualReminderRequestService } from "./manual-reminders"
 import { startPlatformStatusMonitor } from "./platform-status"
 import { DiscordSyncService } from "./runtime/sync-service"
 import { createInteractionHandler } from "./interactions"
-import { runInteraction } from "./interactions/registry"
 import { logError, logInfo, logWarn } from "./log"
 import { client } from "./discord-client"
 import { env } from "./environment"
@@ -271,10 +280,15 @@ client.once(Events.ClientReady, (readyClient) => {
         () => syncService.stop()
     )
     void lifecycle.start("membership reconciliation", async () => {
-        for (const guild of readyClient.guilds.cache.values()) {
-            if (lifecycle.stopped) break
-            await invalidateMembershipGuild(guild.id)
-        }
+        await runWorkBatch(
+            gatewayWork,
+            [...readyClient.guilds.cache.values()],
+            (guild) => guild.id,
+            async (guild) => {
+                if (!lifecycle.stopped)
+                    await invalidateMembershipGuild(guild.id)
+            }
+        )
     })
     void lifecycle.start(
         "command registration",
@@ -310,6 +324,8 @@ function shutdown() {
     if (stopping) return stopping
     logInfo("bot", "Stopping intake and draining active work")
     stopPreparedModals()
+    stopHumanWaits()
+    void stopVerifiedSteamWatches()
     const deadline = setTimeout(() => {
         logError(
             "bot",
@@ -318,8 +334,12 @@ function shutdown() {
         process.exit(1)
     }, 120_000)
     deadline.unref()
+    void gatewayWork.stop()
+    void stopInteractionWork()
     stopping = lifecycle
         .stop(async () => {
+            await stopAllWorkQueues()
+            await botWorkBudget.drain()
             await client.destroy()
             await shutdownConvexClient()
         })
@@ -401,7 +421,9 @@ client.on(Events.GuildCreate, (guild) => {
 
 registerMembershipInvalidationEvents(client, {
     invalidate: async (guildId) => {
-        await lifecycle.run(() => invalidateMembershipGuild(guildId))
+        await lifecycle.run(() =>
+            gatewayWork.run(guildId, () => invalidateMembershipGuild(guildId))
+        )
     },
     reconcile: () => syncService.requestFullResync(),
     failed: (guildId, error) =>
@@ -414,7 +436,12 @@ client.on(Events.GuildMemberAdd, (member) => {
     const config = syncService.getGuildConfig(member.guild.id)
     void lifecycle
         .run(() =>
-            syncGuildMemberAccessMember(member, config?.dashboardAdminRoleId)
+            gatewayWork.run(`${member.guild.id}:${member.id}`, () =>
+                syncGuildMemberAccessMember(
+                    member,
+                    config?.dashboardAdminRoleId
+                )
+            )
         )
         .catch((error) =>
             logError("member-access", "Failed to add member access", {
@@ -428,7 +455,12 @@ client.on(Events.GuildMemberUpdate, (_before, member) => {
     const config = syncService.getGuildConfig(member.guild.id)
     void lifecycle
         .run(() =>
-            syncGuildMemberAccessMember(member, config?.dashboardAdminRoleId)
+            gatewayWork.run(`${member.guild.id}:${member.id}`, () =>
+                syncGuildMemberAccessMember(
+                    member,
+                    config?.dashboardAdminRoleId
+                )
+            )
         )
         .catch((error) =>
             logError("member-access", "Failed to update member access", {
@@ -440,7 +472,11 @@ client.on(Events.GuildMemberUpdate, (_before, member) => {
 })
 client.on(Events.GuildMemberRemove, (member) => {
     void lifecycle
-        .run(() => removeGuildMemberAccess(member.guild.id, member.id))
+        .run(() =>
+            gatewayWork.run(`${member.guild.id}:${member.id}`, () =>
+                removeGuildMemberAccess(member.guild.id, member.id)
+            )
+        )
         .catch((error) =>
             logError("member-access", "Failed to remove member access", {
                 guildId: member.guild.id,

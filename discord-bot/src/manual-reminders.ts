@@ -1,4 +1,5 @@
 import { TaskOwner, startOwnedInterval } from "./runtime/task-owner"
+import { WorkQueue, runWorkBatch } from "./runtime/work-queue"
 import { DurableDelivery } from "./runtime/durable-delivery"
 import { withRequestLease } from "./runtime/request-lease"
 import type { Client } from "discord.js"
@@ -27,6 +28,7 @@ export class ManualReminderRequestService {
     private stopPoll?: () => Promise<void>
     private unsubscribe?: () => void
     private readonly processing = new Set<string>()
+    private readonly work = new WorkQueue({ concurrency: 3 })
 
     constructor(
         private readonly client: Client,
@@ -93,20 +95,29 @@ export class ManualReminderRequestService {
     stop() {
         this.unsubscribe?.()
         this.unsubscribe = undefined
-        return Promise.all([this.stopPoll?.(), this.tasks.stop()])
+        return Promise.all([
+            this.stopPoll?.(),
+            this.work.stop(),
+            this.tasks.stop(),
+        ])
     }
 
     private async processAll(pending: PendingReminder[]) {
-        for (const reminder of pending) {
-            if (this.tasks.stopped) break
-            if (this.processing.has(reminder.id)) continue
-            this.processing.add(reminder.id)
-            try {
-                await this.process(reminder)
-            } finally {
-                this.processing.delete(reminder.id)
+        await runWorkBatch(
+            this.work,
+            pending,
+            (reminder) => reminder.eventId,
+            async (reminder) => {
+                if (this.tasks.stopped || this.processing.has(reminder.id))
+                    return
+                this.processing.add(reminder.id)
+                try {
+                    await this.process(reminder)
+                } finally {
+                    this.processing.delete(reminder.id)
+                }
             }
-        }
+        )
     }
 
     private async process(reminder: PendingReminder) {

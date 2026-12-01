@@ -69,12 +69,16 @@ expires both tag aliases. Delivery checks HTTP status, bounds request duration,
 and retries temporary failures without reporting an already committed write as
 failed. Only roster boards and stratmaps use realtime updates.
 
-Discord synchronization uses separate bounded queues for announcement refreshes,
-event effects, guild maintenance and calendars. Interactive jobs have priority over
-queued background jobs. Event effects serialize per event; announcement writers
-in every lane share message ownership and reload state after acquiring it.
-Publication leases and fencing remain the cross-process authority. See the
-[bot runtime guide](discord-bot/README.md#sync-queues-and-interaction-latency).
+Discord uses process-wide reserved work budgets and bounded feature queues across
+interactions, gateway effects, workers, recovery and maintenance. Commands retain
+individual results; desired-state snapshots coalesce. Awaited child queues and
+human waits yield execution capacity while retaining resource ownership; actual
+I/O keeps its permit until settlement. Initial interaction callbacks bypass work
+admission. Message writers share publication ownership and reload state inside it.
+Convex leases, fencing, revisions and receipts remain the cross-process authority.
+Shutdown cancels unstarted admission and drains actual work before closing clients.
+The fallback worker has its own isolate and budget. See the complete
+[coverage ledger and scheduling contract](docs/discord-work-scheduling.md).
 
 ## Identity and access
 

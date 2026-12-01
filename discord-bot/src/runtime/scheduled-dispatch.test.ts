@@ -13,7 +13,7 @@ function signal(t: TestContext) {
     }))
 }
 
-test("dispatch shutdown finishes the active acknowledgment and claims no new work", async (t) => {
+test("dispatch shutdown finishes all admitted acknowledgments and claims no new work", async (t) => {
     signal(t)
     let claims = 0,
         acknowledged = 0,
@@ -39,7 +39,11 @@ test("dispatch shutdown finishes the active acknowledgment and claims no new wor
             switch (getFunctionName(reference)) {
                 case "discordScheduledDispatch:claim":
                     claims++
-                    return row
+                    return {
+                        ...row,
+                        id: `dispatch-${claims}`,
+                        claimToken: `owner-${claims}`,
+                    }
                 case "discordRequestRecovery:heartbeat":
                     return true
                 case "discordScheduledDispatch:acknowledge":
@@ -65,8 +69,8 @@ test("dispatch shutdown finishes the active acknowledgment and claims no new wor
     assert.equal(acknowledged, 0)
     finish()
     await stopping
-    assert.equal(acknowledged, 1)
-    assert.equal(claims, 1)
+    assert.equal(acknowledged, 3)
+    assert.equal(claims, 3)
 })
 
 test("failed retry persistence is reported while the leased dispatch remains recoverable", async (t) => {

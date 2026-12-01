@@ -50,8 +50,10 @@ import { listReportMembers } from "./interactions/tickets-report-members"
 import { interactionLanguage, reportToErrorsChannel } from "./ui/replies"
 import { getSystemMessages } from "../../src/lib/clan-language/system"
 import { getPanelMessages } from "../../src/lib/clan-language/panels"
+import { botResourceOwnership } from "./runtime/keyed-ownership"
 import type * as drafts from "../../convex/playerReportDrafts"
 import { readReportObservation } from "./public-panels/worker"
+import { WorkQueue, runWorkBatch } from "./runtime/work-queue"
 import { clanStyleForGuild } from "./runtime/clan-language"
 import type * as reports from "../../convex/playerReports"
 import { startOwnedInterval } from "./runtime/task-owner"
@@ -348,6 +350,15 @@ export function reportThreadTitle(
 }
 
 export async function deliverReport(
+    client: Client,
+    scope: Scope,
+    reportId: string
+) {
+    return botResourceOwnership.run(`report:${scope.guildId}:${reportId}`, () =>
+        deliverReportOwned(client, scope, reportId)
+    )
+}
+async function deliverReportOwned(
     client: Client,
     scope: Scope,
     reportId: string
@@ -712,33 +723,50 @@ export async function handlePlayerReport(
 }
 
 export function startReportRecovery(client: Client) {
+    const reportWork = new WorkQueue({ concurrency: 3 })
+    const work = new WorkQueue({ concurrency: 3 })
     let running = false
     const tick = async () => {
         if (running) return
         running = true
         try {
-            for (const guild of client.guilds.cache.values()) {
-                try {
-                    const items = await query<
-                        { reportId: string; reporterId: string }[]
-                    >("pending", { guildId: guild.id })
-                    for (const item of items)
-                        await deliverReport(
-                            client,
-                            { guildId: guild.id, reporterId: item.reporterId },
-                            item.reportId
+            await runWorkBatch(
+                work,
+                [...client.guilds.cache.values()],
+                (guild) => guild.id,
+                async (guild) => {
+                    try {
+                        const items = await query<
+                            { reportId: string; reporterId: string }[]
+                        >("pending", { guildId: guild.id })
+                        await runWorkBatch(
+                            reportWork,
+                            items,
+                            (item) => item.reportId,
+                            async (item) => {
+                                await deliverReport(
+                                    client,
+                                    {
+                                        guildId: guild.id,
+                                        reporterId: item.reporterId,
+                                    },
+                                    item.reportId
+                                )
+                            }
                         )
-                } catch {
-                    console.warn(
-                        "[player-reports] Recovery unavailable; will retry."
-                    )
+                    } catch {
+                        console.warn(
+                            "[player-reports] Recovery unavailable; will retry."
+                        )
+                    }
                 }
-            }
+            )
         } finally {
             running = false
         }
     }
-    return startOwnedInterval(tick, 30_000, (error) =>
+    const stopPoll = startOwnedInterval(tick, 30_000, (error) =>
         console.warn("[player-reports.ts] Worker pass failed", error)
     )
+    return () => Promise.all([stopPoll(), work.stop(), reportWork.stop()])
 }

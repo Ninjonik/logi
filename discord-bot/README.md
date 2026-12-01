@@ -431,31 +431,30 @@ retry and drains an active read. Persistent failures remain visible as
 
 ## Sync queues and interaction latency
 
+All feature handlers, gateway effects, workers and recovery paths use the shared
+work budget and bounded feature queues. The main process reserves 2 realtime,
+4 interactive, 2 read, 6 background and 2 control permits. Initial interaction
+callbacks bypass admission; their acknowledgment guard starts before queuing.
+These are async work permits, not JavaScript threads. The fallback worker has a
+separate isolate and budget. See the [complete coverage ledger](../docs/discord-work-scheduling.md)
+for every feature, resource key, capacity, shutdown behavior and testing contract.
+
 Signup mutations queue the announcement refresh immediately after commit and send
 confirmation before dashboard cache invalidation or signup-thread membership work.
-The runtime has separate bounded lanes: two announcement refreshes, two event
-jobs, two guild-maintenance jobs, and one calendar refresh. Interactive work takes
-the next free announcement/event slot ahead of queued background work. Jobs for
-the same event or guild coalesce and never overlap within their lane; changes
-received during an active job retain one follow-up pass. Active Discord operations
-are never abandoned or preempted to admit a newer job.
+Cards, event effects, guild maintenance and calendars retain local limits 2/2/2/1.
+Snapshot updates coalesce; commands retain individual results. Awaited child work
+and human input yield execution slots, then reacquire them before continuing;
+resource ownership remains held. Same-resource commands remain FIFO.
 
-Full-guild sync queues individual event IDs instead of carrying event snapshots
-through membership, role or panel maintenance. Event workers load their current
-context when they start. Announcement refreshes from both lanes share per-event
-message ownership and read again after acquiring it. Outer event-state saves
-resolve the current publication binding under that ownership, so they cannot
-restore a binding superseded by a card refresh. Fast refreshes only edit existing
-cards; creation and provisioning remain in event sync. Existing publication
-leases, fencing, hashes, ping receipts and uncertain-send reconciliation remain
-in force. This is Discord delivery behavior; dashboard and v1 signup commands and
-contracts are unchanged.
+Event workers reload current context when admitted. All managed message writers
+share publication ownership and preserve durable leases, fencing, hashes, ping
+receipts and uncertain-send reconciliation. Fast card refreshes only edit existing
+cards. Automatic/manual seeding, reports, recaps and thread repair also share
+resource ownership with their live callers. Durable workers claim after admission.
 
-Announcement failures get up to four additional attempts with exponential backoff;
-each attempt reloads state and uses the publication journal. New changes supersede
-pending retries. Calendar requests keep their own completion/error promises even
-when coalesced with background updates. Shutdown cancels pending work/retry timers,
-rejects unstarted durable dispatches and explicit calendar requests, and drains
-all active lanes. `Sync queue status` logs report active/pending counts and
-aggregate wait/run times without message contents. Persistent Discord rate limits
-or a slow operation on the same message can still delay a refresh.
+Shutdown stops intake and collectors, cancels unstarted work, and drains started
+operations and actual I/O. A caller timeout does not free capacity still used by
+its operation. Queue saturation rejects commands; unclaimed durable rows remain
+available for retry. Discord rate limits and slow operations on the same resource
+can still delay updates. `Sync queue status` logs expose queue counts and timings.
+Dashboard and v1 business-operation contracts are unchanged.

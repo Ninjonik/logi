@@ -1,3 +1,4 @@
+import { WorkQueue, runWorkBatch } from "./work-queue"
 import { startOwnedInterval } from "./task-owner"
 
 export type ScheduledClaim = {
@@ -31,6 +32,7 @@ export async function runScheduledBatch(
         failed(error: unknown): void
     }
 ) {
+    const work = new WorkQueue({ concurrency: 3 })
     const outstanding = new Map(jobs.map((job) => [job.id, job]))
     const changed = new Set<string>(),
         scores = new Set<string>()
@@ -45,36 +47,41 @@ export async function runScheduledBatch(
         false
     )
     try {
-        for (const job of jobs) {
-            try {
-                if (!(await ports.renew([job])).includes(job.id)) continue
-                const result = await ports.reconcile(job)
-                if (
-                    !(await ports.complete(job, {
-                        changedEventIds: result.changedEventIds,
-                        scoreEventIds: result.scoreEventIds,
-                    }))
-                )
-                    continue
-                changed.add(job.eventId)
-                for (const id of result.changedEventIds) changed.add(id)
-                for (const id of result.scoreEventIds) scores.add(id)
-                if (job.kind === "attendance-reminder")
-                    attendance.add(job.eventId)
-                if (job.kind === "signup-reminder") signup.add(job.eventId)
-            } catch (error) {
-                ports.failed(error)
+        await runWorkBatch(
+            work,
+            jobs,
+            (job) => job.eventId,
+            async (job) => {
                 try {
-                    await ports.release(job)
-                } catch (failure) {
-                    ports.failed(failure)
+                    if (!(await ports.renew([job])).includes(job.id)) return
+                    const result = await ports.reconcile(job)
+                    if (
+                        !(await ports.complete(job, {
+                            changedEventIds: result.changedEventIds,
+                            scoreEventIds: result.scoreEventIds,
+                        }))
+                    )
+                        return
+                    changed.add(job.eventId)
+                    for (const id of result.changedEventIds) changed.add(id)
+                    for (const id of result.scoreEventIds) scores.add(id)
+                    if (job.kind === "attendance-reminder")
+                        attendance.add(job.eventId)
+                    if (job.kind === "signup-reminder") signup.add(job.eventId)
+                } catch (error) {
+                    ports.failed(error)
+                    try {
+                        await ports.release(job)
+                    } catch (failure) {
+                        ports.failed(failure)
+                    }
+                } finally {
+                    outstanding.delete(job.id)
                 }
-            } finally {
-                outstanding.delete(job.id)
             }
-        }
+        )
     } finally {
-        await stop()
+        await Promise.all([stop(), work.stop()])
     }
     return {
         changedEventIds: [...changed],

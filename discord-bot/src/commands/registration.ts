@@ -9,6 +9,7 @@ import {
     type ResolvedCommandSettings,
 } from "../../../src/domain/discord-commands/command-settings"
 import type { GuildCommandConfig } from "../../../src/domain/discord-commands/guild-config"
+import { WorkQueue, mapConcurrent } from "../runtime/work-queue"
 import type { GuildCommandConfigs } from "./guild-configs"
 
 /** The parts of a discord.js `Guild` registration uses. */
@@ -94,6 +95,7 @@ function failureOf(error: unknown): RegistrationFailure {
  * so "Zaregistrováno …" moves after every save (N3-B02).
  */
 export function createCommandRegistration(ports: CommandRegistrationPorts) {
+    const work = new WorkQueue({ concurrency: 2 })
     const registered = new Map<
         string,
         { signature: string; language: string; handledRequestAt?: number }
@@ -185,9 +187,8 @@ export function createCommandRegistration(ports: CommandRegistrationPorts) {
         reason: RegistrationReason
     ) {
         if (stopped) return Promise.resolve()
-        const current = running.get(guild.id)
-        const next = (current ?? Promise.resolve())
-            .then(() => register(guild, reason))
+        const next = work
+            .run(guild.id, () => register(guild, reason))
             .finally(() => {
                 if (running.get(guild.id) === next) running.delete(guild.id)
             })
@@ -232,12 +233,14 @@ export function createCommandRegistration(ports: CommandRegistrationPorts) {
             stopped = true
             for (const timer of timers.values()) cancel(timer)
             timers.clear()
-            await Promise.allSettled([...running.values()])
+            await Promise.allSettled([work.stop(), ...running.values()])
         },
 
         /** Every server the bot is in, one after another (ClientReady). */
         async registerAll(guilds: Iterable<RegistrationGuild>) {
-            for (const guild of guilds) await registerGuild(guild, "ready")
+            await mapConcurrent([...guilds], 2, (guild) =>
+                registerGuild(guild, "ready")
+            )
         },
 
         /**

@@ -319,9 +319,20 @@ export const decide = mutation({
  * boundary can resume; interrupted/legacy sends require operator evidence.
  */
 export const claimNotifications = mutation({
-    args: { secret: v.string(), durable: v.optional(v.boolean()) },
+    args: {
+        secret: v.string(),
+        durable: v.optional(v.boolean()),
+        limit: v.optional(v.number()),
+    },
     handler: async (ctx, args) => {
         assertBotSecret(args.secret)
+        if (
+            args.limit !== undefined &&
+            (!Number.isInteger(args.limit) ||
+                args.limit < 1 ||
+                args.limit > NOTIFICATION_BATCH)
+        )
+            throw new Error("Invalid notification claim limit")
         const now = Date.now()
         const due = await ctx.db
             .query("teamRequests")
@@ -330,7 +341,7 @@ export const claimNotifications = mutation({
                     .eq("notificationStatus", "pending")
                     .lte("notificationNextAttemptAt", now)
             )
-            .take(NOTIFICATION_BATCH)
+            .take(args.limit ?? NOTIFICATION_BATCH)
         const claimed = []
         for (const row of due) {
             if ((row.notificationLeaseUntil ?? 0) > now) continue

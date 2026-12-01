@@ -1,5 +1,6 @@
 import { makeFunctionReference } from "convex/server"
 import { startOwnedInterval } from "./task-owner"
+import { WorkQueue } from "./work-queue"
 import type { Client } from "discord.js"
 
 import {
@@ -137,10 +138,12 @@ export function applicationEmoji(client: Client) {
 /** Provisions on start and re-checks hourly; never blocks or fails the bot. */
 export function startApplicationEmojiProvisioning(client: Client) {
     // Cheap while fresh: the service itself decides when an hour has passed.
-    return startOwnedInterval(
-        () => applicationEmoji(client).emoji(),
+    const work = new WorkQueue({ concurrency: 1 })
+    const stop = startOwnedInterval(
+        () => work.run("emoji", () => applicationEmoji(client).emoji()),
         RETRY_MS,
         (error) =>
             console.warn("[application-emoji] Provisioning failed", error)
     )
+    return () => Promise.all([stop(), work.stop()])
 }

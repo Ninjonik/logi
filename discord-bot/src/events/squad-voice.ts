@@ -14,6 +14,7 @@ import {
     type GuildBasedChannel,
     type OverwriteResolvable,
 } from "discord.js"
+import { mapConcurrent } from "../runtime/work-queue"
 
 import { ResourceCreateRejected } from "../../../src/application/discord-publications/create-event-resource"
 import {
@@ -32,13 +33,11 @@ export type SquadVoiceNames = {
 }
 
 async function fetchChannels(guild: Guild, ids: readonly string[]) {
-    const channels = await Promise.all(
-        ids.map((id) =>
-            guild.channels
-                .fetch(id)
-                .then((channel) => channel ?? null)
-                .catch(missingDiscordResource(10003))
-        )
+    const channels = await mapConcurrent(ids, 4, (id) =>
+        guild.channels
+            .fetch(id)
+            .then((channel) => channel ?? null)
+            .catch(missingDiscordResource(10003))
     )
     return channels.filter((channel): channel is GuildBasedChannel =>
         Boolean(channel)

@@ -2,9 +2,18 @@ import {
     applicationRefs,
     type ApplicationState,
 } from "./membership-application-store"
+import { WorkQueue } from "../runtime/work-queue"
 import { env } from "../environment"
 import { convex } from "../convex"
 import { logWarn } from "../log"
+
+let watchesStopped = false
+const updates = new WorkQueue({ concurrency: 2, lane: "interactive" })
+export function stopVerifiedSteamWatches() {
+    watchesStopped = true
+    for (const stop of active.values()) stop()
+    return updates.stop()
+}
 
 /**
  * L6-27 / L6-B05: after the applicant verifies Steam on the web, the private
@@ -21,6 +30,7 @@ export function watchVerifiedSteam(input: {
     onVerified(state: ApplicationState): Promise<unknown>
     timeoutMs?: number
 }) {
+    if (watchesStopped) return () => {}
     const key = `${input.guildId}:${input.userId}`
     active.get(key)?.()
     const watch = convex.watchQuery(applicationRefs.state, {
@@ -45,13 +55,20 @@ export function watchVerifiedSteam(input: {
             return
         }
         if (!state?.verifiedSteamId) return
+        const verified = state
         stop()
-        void input.onVerified(state).catch((error) =>
-            logWarn("interaction", "Could not update the application message", {
-                guildId: input.guildId,
-                error,
-            })
-        )
+        void updates
+            .run(key, () => input.onVerified(verified))
+            .catch((error) =>
+                logWarn(
+                    "interaction",
+                    "Could not update the application message",
+                    {
+                        guildId: input.guildId,
+                        error,
+                    }
+                )
+            )
     })
     const timer = setTimeout(stop, input.timeoutMs ?? EDIT_WINDOW_MS)
     timer.unref?.()

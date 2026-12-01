@@ -23,6 +23,7 @@ import {
     type Guild,
 } from "discord.js"
 import { TaskOwner, startOwnedInterval } from "../runtime/task-owner"
+import { WorkQueue, runWorkBatch } from "../runtime/work-queue"
 import { withRequestLease } from "../runtime/request-lease"
 
 import {
@@ -326,6 +327,7 @@ export class RosterChangeRequestService {
     private stopPoll?: () => Promise<void>
     private unsubscribe?: () => void
     private readonly processing = new Set<string>()
+    private readonly work = new WorkQueue({ concurrency: 3 })
 
     constructor(
         private readonly client: Client,
@@ -387,20 +389,29 @@ export class RosterChangeRequestService {
     stop() {
         this.unsubscribe?.()
         this.unsubscribe = undefined
-        return Promise.all([this.stopPoll?.(), this.tasks.stop()])
+        return Promise.all([
+            this.stopPoll?.(),
+            this.work.stop(),
+            this.tasks.stop(),
+        ])
     }
 
     private async processAll(pending: PendingRequest[]) {
-        for (const request of pending) {
-            if (this.tasks.stopped) break
-            if (this.processing.has(request.id)) continue
-            this.processing.add(request.id)
-            try {
-                await this.process(request)
-            } finally {
-                this.processing.delete(request.id)
+        await runWorkBatch(
+            this.work,
+            pending,
+            (request) => request.eventId,
+            async (request) => {
+                if (this.tasks.stopped || this.processing.has(request.id))
+                    return
+                this.processing.add(request.id)
+                try {
+                    await this.process(request)
+                } finally {
+                    this.processing.delete(request.id)
+                }
             }
-        }
+        )
     }
 
     private async process(request: PendingRequest) {

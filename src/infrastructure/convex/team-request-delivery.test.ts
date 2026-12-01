@@ -165,3 +165,33 @@ test("old unreceipted team work needs scoped operator evidence and retains its r
     assert.ok(claim.claimToken)
     await assert.rejects(invoke(delivery.reconcile, ctx, args), /Active/)
 })
+
+test("notification consumers can claim one admitted item without leasing the remaining backlog", async (t) => {
+    const ctx = fixture(t)
+    const original = ctx.db.tables.teamRequests[0]
+    ctx.db.seed("teamRequests", { ...original, _id: "teamRequests:two" })
+    const first = await invoke(claimNotifications, ctx, {
+        secret,
+        durable: true,
+        limit: 1,
+    })
+    assert.equal(first.length, 1)
+    assert.equal(
+        ctx.db.tables.teamRequests.filter(
+            (row) => row.notificationAttempts === 0
+        ).length,
+        1
+    )
+    const next = await invoke(claimNotifications, ctx, {
+        secret,
+        durable: true,
+        limit: 1,
+    })
+    assert.equal(next.length, 1)
+    assert.notEqual(first[0].requestId, next[0].requestId)
+    for (const limit of [0, -1, 0.5, 1000])
+        await assert.rejects(
+            invoke(claimNotifications, ctx, { secret, durable: true, limit }),
+            /Invalid notification claim limit/
+        )
+})

@@ -16,6 +16,7 @@ import {
 import { reportClanDiscordError } from "../error-reporting"
 import { startOwnedInterval } from "../runtime/task-owner"
 import { makeFunctionReference } from "convex/server"
+import { WorkQueue } from "../runtime/work-queue"
 import type { Client } from "discord.js"
 import { env } from "../environment"
 import { convex } from "../convex"
@@ -203,6 +204,7 @@ export async function syncManagedMemberRoles(client: Client, guildId: string) {
 
 /** Independent recovery polling also runs when no event/config subscription changes. */
 export function startManagedRoleWorker(client: Client) {
+    const work = new WorkQueue({ concurrency: 3 })
     let running = false,
         offset = 0
     const tick = async () => {
@@ -221,7 +223,9 @@ export function startManagedRoleWorker(client: Client) {
             )
             offset = (offset + batch.length) % guildIds.length
             const results = await Promise.allSettled(
-                batch.map((id) => syncManagedMemberRoles(client, id))
+                batch.map((id) =>
+                    work.run(id, () => syncManagedMemberRoles(client, id))
+                )
             )
             results.forEach((result, i) => {
                 if (result.status === "rejected")
@@ -235,7 +239,8 @@ export function startManagedRoleWorker(client: Client) {
             running = false
         }
     }
-    return startOwnedInterval(tick, 10_000, (error) =>
+    const stopPoll = startOwnedInterval(tick, 10_000, (error) =>
         console.warn("[sync/managed-member-roles.ts] Worker pass failed", error)
     )
+    return () => Promise.all([stopPoll(), work.stop()])
 }

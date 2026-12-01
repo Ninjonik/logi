@@ -1,3 +1,6 @@
+import { KeyedOwnership } from "../runtime/keyed-ownership"
+
+const publicationOwnership = new KeyedOwnership()
 import {
     ChannelType,
     MessageFlags,
@@ -135,6 +138,15 @@ export async function publishManagedMessage(
         allowCreate?: boolean
         reuseCurrent?: boolean
     }
+): Promise<string | null> {
+    return publicationOwnership.run(`${input.guildId}:${input.key}`, () =>
+        publishOwnedMessage(client, input)
+    )
+}
+
+async function publishOwnedMessage(
+    client: Client,
+    input: Parameters<typeof publishManagedMessage>[1]
 ) {
     const guild = await client.guilds.fetch(input.guildId)
     const readChannel = async (id: string) => {
