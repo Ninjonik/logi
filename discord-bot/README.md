@@ -418,3 +418,13 @@ them preserves the existing signup. Late signups still require a reason.
 This is a Discord interaction convenience over the existing shared signup command.
 Dashboard and v1 writers retain their explicit group/preference inputs and existing
 authorization, capacity and late-signup rules; no new API operation is needed.
+
+## Sync startup recovery
+
+Event synchronization retries failed startup reads with exponential backoff from
+one second up to thirty seconds. A temporary Convex timeout no longer leaves the
+bot online with an empty guild cache until its next restart. Partial subscriptions
+are released before retrying; scheduled dispatch and announcement migration start
+only after the guild snapshot and event index are ready. Shutdown cancels a pending
+retry and drains an active read. Persistent failures remain visible as
+`Sync startup failed; retrying` warnings in the `sync-service` logs.

@@ -67,11 +67,42 @@ export class DiscordSyncService {
     private flushDueAt?: number
     private isFlushing = false
     private fullResyncRequested = false
+    private starting?: Promise<void | undefined>
+    private cancelStartupRetry?: () => void
 
     constructor(private readonly client: Client) {}
 
     start() {
-        return this.tasks.run(() => this.initialize())
+        return (this.starting ??= this.tasks.run(async () => {
+            let retryMs = 1000
+            while (!this.tasks.stopped) {
+                try {
+                    await this.initialize()
+                    return
+                } catch (error) {
+                    this.guildCache.disconnect()
+                    this.eventIndexUnsubscribe?.()
+                    this.eventIndexUnsubscribe = undefined
+                    if (this.tasks.stopped) return
+                    logWarn("sync-service", "Sync startup failed; retrying", {
+                        error,
+                        retryMs,
+                    })
+                    await new Promise<void>((resolve) => {
+                        const timer = setTimeout(() => {
+                            this.cancelStartupRetry = undefined
+                            resolve()
+                        }, retryMs)
+                        this.cancelStartupRetry = () => {
+                            clearTimeout(timer)
+                            this.cancelStartupRetry = undefined
+                            resolve()
+                        }
+                    })
+                    retryMs = Math.min(retryMs * 2, 30_000)
+                }
+            }
+        }))
     }
 
     private async initialize() {
@@ -150,6 +181,7 @@ export class DiscordSyncService {
     }
 
     stop() {
+        this.cancelStartupRetry?.()
         for (const work of this.scheduledWork.values())
             for (const item of work)
                 item.reject(new Error("Sync stopped before dispatch started"))
