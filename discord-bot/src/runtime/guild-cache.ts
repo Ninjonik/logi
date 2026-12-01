@@ -89,7 +89,13 @@ export class GuildCache {
 
     stop() {
         this.stopped = true
+        this.disconnect()
+    }
+
+    /** Release a partial startup subscription before retrying initialization. */
+    disconnect() {
         this.unsubscribe?.()
+        this.unsubscribe = undefined
     }
 
     get(guildId: string) {

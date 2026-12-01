@@ -587,3 +587,9 @@ With separate registration and info channels, the summary lives in registration.
 Logi moves the summary below its new channel posts, edits it when event details
 change, and removes it when registration closes for the last event. This Discord
 message uses existing signup operations and has no separate public API lifecycle.
+
+If the backend is temporarily unavailable while the Discord bot starts, event
+synchronization retries automatically. Scheduled announcements wait until the
+bot has loaded its configuration and event list. An online bot indicator alone
+does not mean event synchronization is ready; persistent startup failures appear
+in the administrator's bot logs.

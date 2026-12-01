@@ -408,3 +408,120 @@ test("existing upcoming events next week and later may bypass publication failur
     }
     await service.stop()
 })
+
+async function settleStartup() {
+    for (let i = 0; i < 30; i++) await Promise.resolve()
+}
+
+for (const failingRead of ["guild snapshot", "event index"] as const) {
+    test(`sync startup recovers a timed-out ${failingRead} and releases partial subscriptions`, async (t) => {
+        t.mock.timers.enable({ apis: ["setTimeout"] })
+        let reads = 0
+        let subscriptions = 0
+        let released = 0
+        const snapshot = {
+            guilds: [
+                {
+                    id: "guild-record",
+                    discordId: boardConfig.guildId,
+                    updatedAt: "1",
+                },
+            ],
+            configs: [boardConfig],
+            groups: [],
+            calendarItems: [],
+            squadPresets: [],
+            topicPresets: [],
+        }
+        t.mock.method(ConvexReactClient.prototype, "query", async () => {
+            reads++
+            if (reads === (failingRead === "guild snapshot" ? 1 : 2))
+                throw new Error("Function execution timed out")
+            // Each attempt reads the guild snapshot before the event index.
+            if (failingRead === "guild snapshot")
+                return reads === 2 ? snapshot : { events: [], rosters: [] }
+            return reads === 1 || reads === 3
+                ? snapshot
+                : { events: [], rosters: [] }
+        })
+        t.mock.method(ConvexReactClient.prototype, "watchQuery", () => ({
+            onUpdate: () => {
+                subscriptions++
+                return () => {
+                    released++
+                }
+            },
+        }))
+        const service = new DiscordSyncService({} as Client)
+        const starting = service.start()
+        assert.equal(
+            service.start(),
+            starting,
+            "concurrent starts share initialization"
+        )
+        let ready = false
+        void starting.then(() => {
+            ready = true
+        })
+        await settleStartup()
+        assert.equal(
+            ready,
+            false,
+            "dependent dispatch worker must wait for recovery"
+        )
+        assert.equal(released, failingRead === "event index" ? 1 : 0)
+        t.mock.timers.tick(999)
+        await settleStartup()
+        assert.equal(ready, false)
+        t.mock.timers.tick(1)
+        await starting
+        assert.equal(service.getGuildConfig(boardConfig.guildId), boardConfig)
+        assert.equal(
+            subscriptions - released,
+            2,
+            "exactly one subscription per snapshot"
+        )
+        await service.stop()
+        assert.equal(subscriptions, released)
+    })
+}
+
+test("shutdown cancels startup backoff without another backend request", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    let reads = 0
+    t.mock.method(ConvexReactClient.prototype, "query", async () => {
+        reads++
+        throw new Error("Function execution timed out")
+    })
+    const service = new DiscordSyncService({} as Client)
+    const starting = service.start()
+    await settleStartup()
+    await service.stop()
+    await starting
+    t.mock.timers.tick(60_000)
+    await settleStartup()
+    assert.equal(reads, 1)
+})
+
+test("repeated startup failures back off at thirty seconds and keep retrying", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    let reads = 0
+    t.mock.method(ConvexReactClient.prototype, "query", async () => {
+        reads++
+        throw new Error("Backend unavailable")
+    })
+    const service = new DiscordSyncService({} as Client)
+    const starting = service.start()
+    await settleStartup()
+    for (const delay of [1000, 2000, 4000, 8000, 16000, 30000, 30000]) {
+        const previousReads = reads
+        t.mock.timers.tick(delay - 1)
+        await settleStartup()
+        assert.equal(reads, previousReads)
+        t.mock.timers.tick(1)
+        await settleStartup()
+        assert.equal(reads, previousReads + 1)
+    }
+    await service.stop()
+    await starting
+})
