@@ -1,4 +1,5 @@
 import type { MessageCreateOptions } from "discord.js"
+import { mapConcurrent } from "../runtime/work-queue"
 
 import {
     isNewMap,
@@ -765,87 +766,82 @@ async function runCombined(
     // P4-38: each row reads the same live data as the server's own panel, so
     // the queue and the next map show when the provider reports them. Public
     // data only: no roster, no password, no match (P4-B08).
-    const rows = await Promise.all(
-        panel.servers.map(async (server) => {
-            const read = (await serverFacts(panel, server, ports, warnings))
-                .facts
-            const seed = pass.seeds.find(
-                (entry) => entry.connectionId === server.connectionId
-            )
-            // P5-16: a seeding server counts players from the run's reading.
-            const facts: LiveServerFacts =
+    const rows = await mapConcurrent(panel.servers, 3, async (server) => {
+        const read = (await serverFacts(panel, server, ports, warnings)).facts
+        const seed = pass.seeds.find(
+            (entry) => entry.connectionId === server.connectionId
+        )
+        // P5-16: a seeding server counts players from the run's reading.
+        const facts: LiveServerFacts =
+            seed && content.seedProgress
+                ? { ...read, players: seedPanelPlayers(seed, read.players) }
+                : read
+        return {
+            connectionId: server.connectionId,
+            title: server.name ?? facts.serverName ?? "—",
+            facts,
+            paused: false,
+            seed:
                 seed && content.seedProgress
-                    ? { ...read, players: seedPanelPlayers(seed, read.players) }
-                    : read
-            return {
-                connectionId: server.connectionId,
-                title: server.name ?? facts.serverName ?? "—",
-                facts,
-                paused: false,
-                seed:
-                    seed && content.seedProgress
-                        ? { liveFrom: seed.liveFrom }
-                        : null,
-                liveFrom: server.seedPlan?.liveFrom ?? 40,
-                joinUrl:
-                    content.joinButton && server.join
-                        ? serverJoinUrl(pass.siteUrl, server.join.slug)
-                        : null,
-                joinable: Boolean(
-                    server.gameId === "wardogs"
-                        ? server.join?.joinCode
-                        : server.join?.address
-                ),
-                // P2-43..45: the address or join code under the row, when shown.
-                address:
-                    content.address && server.gameId !== "wardogs"
-                        ? (server.join?.address ?? null)
-                        : null,
-                joinCode:
-                    content.joinCode && server.gameId === "wardogs"
-                        ? (server.join?.joinCode ?? null)
-                        : null,
-                seedBar:
-                    seed && content.seedProgress
-                        ? seedProgress(facts.players, seed.liveFrom).bar
-                        : null,
-            }
-        })
-    )
+                    ? { liveFrom: seed.liveFrom }
+                    : null,
+            liveFrom: server.seedPlan?.liveFrom ?? 40,
+            joinUrl:
+                content.joinButton && server.join
+                    ? serverJoinUrl(pass.siteUrl, server.join.slug)
+                    : null,
+            joinable: Boolean(
+                server.gameId === "wardogs"
+                    ? server.join?.joinCode
+                    : server.join?.address
+            ),
+            // P2-43..45: the address or join code under the row, when shown.
+            address:
+                content.address && server.gameId !== "wardogs"
+                    ? (server.join?.address ?? null)
+                    : null,
+            joinCode:
+                content.joinCode && server.gameId === "wardogs"
+                    ? (server.join?.joinCode ?? null)
+                    : null,
+            seedBar:
+                seed && content.seedProgress
+                    ? seedProgress(facts.players, seed.liveFrom).bar
+                    : null,
+        }
+    })
     const style: PanelStyle = resolvePanelStyle(
         { presentation: { style: panel.presentation?.style ?? null } },
         pass.graphics.defaultStyle
     )
     // Each row carries its current map on the right (P7-B09); style C is
     // text only (P7-12).
-    const servers = await Promise.all(
-        rows.map(async (row) => {
-            const mapKey = row.facts.map?.key ?? null
-            const image =
-                look.layout.showMap && panel.artwork && mapKey && style !== "c"
-                    ? resolvePanelMapImage({
-                          game: row.facts.game,
-                          mapKey,
-                          overrides: pass.graphics.mapOverrides,
-                      })
-                    : null
-            let thumbnail: MessageMedia | null = null
-            // P8-30: a clan's own map image is attached like Logi's art.
-            if (image && channel.canAttach) {
-                const file = await ports
-                    .mapImage(row.facts.game, mapKey, "thumb")
-                    .catch(() => null)
-                if (file) {
-                    thumbFiles.push(file)
-                    thumbnail = {
-                        url: `attachment://${file.name}`,
-                        description: file.description,
-                    }
+    const servers = await mapConcurrent(rows, 3, async (row) => {
+        const mapKey = row.facts.map?.key ?? null
+        const image =
+            look.layout.showMap && panel.artwork && mapKey && style !== "c"
+                ? resolvePanelMapImage({
+                      game: row.facts.game,
+                      mapKey,
+                      overrides: pass.graphics.mapOverrides,
+                  })
+                : null
+        let thumbnail: MessageMedia | null = null
+        // P8-30: a clan's own map image is attached like Logi's art.
+        if (image && channel.canAttach) {
+            const file = await ports
+                .mapImage(row.facts.game, mapKey, "thumb")
+                .catch(() => null)
+            if (file) {
+                thumbFiles.push(file)
+                thumbnail = {
+                    url: `attachment://${file.name}`,
+                    description: file.description,
                 }
             }
-            return { ...row, thumbnail }
-        })
-    )
+        }
+        return { ...row, thumbnail }
+    })
     // P7-19: in style B the banner on top, "Vlci · Naše servery · Hell Let
     // Loose a Wardogs" over the first server's banner or map.
     const first = servers[0]

@@ -1,3 +1,12 @@
+import { WorkAdmissionError } from "../runtime/work-budget"
+import { WorkQueue } from "../runtime/work-queue"
+
+const interactionWork = new WorkQueue({ concurrency: 4, lane: "interactive" })
+const readWork = new WorkQueue({ concurrency: 2, lane: "read" })
+export function stopInteractionWork() {
+    return Promise.all([interactionWork.stop(), readWork.stop()])
+}
+let interactionSequence = 0
 /**
  * The interaction handler registry. A feature module routes its own slash
  * commands, autocomplete, buttons, select menus and modals by registering
@@ -260,9 +269,32 @@ export async function runInteraction(
     const guarded = protectInteraction(source)
     const interaction = guarded.interaction
     try {
-        await handle(interaction)
+        const queue =
+            source.isAutocomplete?.() ||
+            ("commandName" in source &&
+                ["stats", "player", "server-status"].includes(
+                    source.commandName
+                ))
+                ? readWork
+                : interactionWork
+        await queue.run(
+            source.id ?? `local:${++interactionSequence}`,
+            async () => {
+                if (
+                    source.isAutocomplete?.() &&
+                    Date.now() - source.createdTimestamp >= 2500
+                )
+                    return
+                return handle(interaction)
+            },
+            1
+        )
     } catch (error) {
-        if (error instanceof PreparedModalExpired) return
+        if (
+            error instanceof PreparedModalExpired ||
+            (error instanceof WorkAdmissionError && error.reason === "stopped")
+        )
+            return
         deps.logError("interaction", "Discord interaction failed", {
             type: interaction.type,
             customId:

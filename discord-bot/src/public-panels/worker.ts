@@ -4,6 +4,7 @@ import {
     type Guild,
     type MessageCreateOptions,
 } from "discord.js"
+import { WorkQueue, runWorkBatch } from "../runtime/work-queue"
 import { startOwnedInterval } from "../runtime/task-owner"
 import { processMatchRecaps } from "../sync/match-recaps"
 import { makeFunctionReference } from "convex/server"
@@ -232,6 +233,8 @@ export function startPublicPanelWorker(
     client: Client,
     options: { refreshCalendar?: CalendarRefresher } = {}
 ) {
+    const guildWork = new WorkQueue({ concurrency: 2 })
+    const panelWork = new WorkQueue({ concurrency: 2 })
     let running = false
     let heartbeatAt = 0
     const startedAt = Date.now()
@@ -443,33 +446,47 @@ export function startPublicPanelWorker(
             now,
         }
         const ports = portsFor(guild, pass)
-        for (const panel of waiting) {
-            const state = panelStateKey(panel)
-            try {
-                const result = await runPanel(
-                    panel,
-                    { ...pass, now: Date.now() },
-                    ports,
-                    memory
-                )
-                const nextAt =
-                    result?.retryInMs !== undefined
-                        ? Date.now() + result.retryInMs
-                        : result && !result.attempt.ok
-                          ? Date.now() + 30_000
-                          : Date.now() + 60_000
-                due.set(panel._id, { at: nextAt, state })
-                if (result)
-                    await report(guild.id, panel._id, result.attempt, result)
-            } catch (error) {
-                due.set(panel._id, { at: Date.now() + 30_000, state })
-                logWarn("public-panels", "Panel refresh failed; will retry", {
-                    guildId: guild.id,
-                    panelId: panel._id,
-                    error,
-                })
+        await runWorkBatch(
+            panelWork,
+            waiting,
+            (panel) => panel._id,
+            async (panel) => {
+                const state = panelStateKey(panel)
+                try {
+                    const result = await runPanel(
+                        panel,
+                        { ...pass, now: Date.now() },
+                        ports,
+                        memory
+                    )
+                    const nextAt =
+                        result?.retryInMs !== undefined
+                            ? Date.now() + result.retryInMs
+                            : result && !result.attempt.ok
+                              ? Date.now() + 30_000
+                              : Date.now() + 60_000
+                    due.set(panel._id, { at: nextAt, state })
+                    if (result)
+                        await report(
+                            guild.id,
+                            panel._id,
+                            result.attempt,
+                            result
+                        )
+                } catch (error) {
+                    due.set(panel._id, { at: Date.now() + 30_000, state })
+                    logWarn(
+                        "public-panels",
+                        "Panel refresh failed; will retry",
+                        {
+                            guildId: guild.id,
+                            panelId: panel._id,
+                            error,
+                        }
+                    )
+                }
             }
-        }
+        )
         return true
     }
 
@@ -480,21 +497,26 @@ export function startPublicPanelWorker(
         if (running) return
         running = true
         try {
-            for (const guild of client.guilds.cache.values()) {
-                try {
-                    if (await runGuild(guild)) visited.add(guild.id)
-                } catch (error) {
-                    // One workspace's failure never blocks the others.
-                    logWarn(
-                        "public-panels",
-                        "Panel configuration unavailable",
-                        {
-                            guildId: guild.id,
-                            error,
-                        }
-                    )
+            await runWorkBatch(
+                guildWork,
+                [...client.guilds.cache.values()],
+                (guild) => guild.id,
+                async (guild) => {
+                    try {
+                        if (await runGuild(guild)) visited.add(guild.id)
+                    } catch (error) {
+                        // One workspace's failure never blocks the others.
+                        logWarn(
+                            "public-panels",
+                            "Panel configuration unavailable",
+                            {
+                                guildId: guild.id,
+                                error,
+                            }
+                        )
+                    }
                 }
-            }
+            )
             if (Date.now() - heartbeatAt >= BOT_HEARTBEAT_INTERVAL_MS) {
                 heartbeatAt = Date.now()
                 const guildIds = [...visited]
@@ -514,7 +536,8 @@ export function startPublicPanelWorker(
             running = false
         }
     }
-    return startOwnedInterval(tick, 15_000, (error) =>
+    const stopPoll = startOwnedInterval(tick, 15_000, (error) =>
         console.warn("[public-panels/worker.ts] Worker pass failed", error)
     )
+    return () => Promise.all([stopPoll(), guildWork.stop(), panelWork.stop()])
 }

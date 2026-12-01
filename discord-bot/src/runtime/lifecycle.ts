@@ -1,3 +1,4 @@
+import { WorkAdmissionError } from "./work-budget"
 import { TaskOwner } from "./task-owner"
 
 export type StopService = () => void | Promise<unknown>
@@ -18,9 +19,15 @@ export class BotLifecycle {
     }
 
     run(work: () => Promise<unknown>) {
-        return this.tasks
-            .run(work)
-            .catch((error) => this.failed("gateway task", error))
+        return this.tasks.run(work).catch((error) => {
+            if (
+                this.closing &&
+                error instanceof WorkAdmissionError &&
+                error.reason === "stopped"
+            )
+                return
+            this.failed("gateway task", error)
+        })
     }
 
     start(
@@ -38,6 +45,12 @@ export class BotLifecycle {
                 else this.stops.add(stop)
             })
             .catch((error) => {
+                if (
+                    this.closing &&
+                    error instanceof WorkAdmissionError &&
+                    error.reason === "stopped"
+                )
+                    return
                 this.failed(name, error)
                 if (this.closing) throw error
             })

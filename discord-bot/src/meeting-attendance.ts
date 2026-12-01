@@ -1,3 +1,4 @@
+import { WorkQueue, runWorkBatch } from "./runtime/work-queue"
 import { TaskOwner } from "./runtime/task-owner"
 import type { Client } from "discord.js"
 
@@ -25,6 +26,7 @@ type AttendanceResult = {
 /** Handles dashboard-triggered requests using fresh REST reads of roster candidates only. */
 export class MeetingAttendanceRequestService {
     private readonly tasks = new TaskOwner()
+    private readonly work = new WorkQueue({ concurrency: 3 })
     private unsubscribe?: () => void
     private readonly processingRequestIds = new Set<string>()
 
@@ -64,25 +66,28 @@ export class MeetingAttendanceRequestService {
     stop() {
         this.unsubscribe?.()
         this.unsubscribe = undefined
-        return this.tasks.stop()
+        return Promise.all([this.work.stop(), this.tasks.stop()])
     }
 
     private async processRequests(requests: PendingRequest[]) {
-        for (const request of requests) {
-            if (this.tasks.stopped) break
-            if (this.processingRequestIds.has(request._id)) continue
-            this.processingRequestIds.add(request._id)
-            void this.tasks
-                .run(() => this.processRequest(request))
-                .catch((error) =>
-                    logError("meeting-attendance", "Attendance task failed", {
-                        error,
-                    })
+        await runWorkBatch(
+            this.work,
+            requests,
+            (request) => String(request.rosterId),
+            async (request) => {
+                if (
+                    this.tasks.stopped ||
+                    this.processingRequestIds.has(request._id)
                 )
-                .finally(() => {
+                    return
+                this.processingRequestIds.add(request._id)
+                try {
+                    await this.processRequest(request)
+                } finally {
                     this.processingRequestIds.delete(request._id)
-                })
-        }
+                }
+            }
+        )
     }
 
     private async processRequest(request: PendingRequest) {

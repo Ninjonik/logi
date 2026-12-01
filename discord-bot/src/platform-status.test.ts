@@ -21,6 +21,7 @@ test("status ticks do not overlap and stopping waits for actual completion", asy
         })
     })
     t.mock.timers.tick(900_000)
+    await new Promise<void>((resolve) => setImmediate(resolve))
     assert.equal(calls, 1)
     let drained = false
     const stopping = stop().then(() => {

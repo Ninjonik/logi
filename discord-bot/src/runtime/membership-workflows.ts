@@ -19,6 +19,7 @@ import { resumeApplicationDecision } from "../interactions/membership-decision"
 import { convexTicketPorts, provisionTicket } from "../interactions/tickets"
 import { startConvexWorkSignal } from "./convex-work-signal"
 import { dmSettingsUrl } from "../events/match-context"
+import { WorkQueue, runWorkBatch } from "./work-queue"
 import { makeFunctionReference } from "convex/server"
 import { ChannelType, type Client } from "discord.js"
 import { startOwnedInterval } from "./task-owner"
@@ -283,54 +284,71 @@ export function startMembershipWorkflowRecovery(client: Client) {
             ),
             { secret: env.internalSecret, ...args }
         )
+    const work = new WorkQueue({ concurrency: 3 })
     let stopped = false
     const stop = startConvexWorkSignal(
         "membership-workflow",
         async () => {
-            for (let i = 0; i < 5 && !stopped; i++) {
-                const row = (await call(
-                    "claimWorkflow"
-                )) as MembershipWorkflow | null
-                if (!row) break
-                let lost = false
-                const heartbeat = async () => {
-                    if (
-                        lost ||
-                        !(await call("workflowHeartbeat", {
+            await runWorkBatch(
+                work,
+                [0, 1, 2],
+                (slot) => String(slot),
+                async () => {
+                    for (let i = 0; i < 5 && !stopped; i++) {
+                        const row = (await call(
+                            "claimWorkflow"
+                        )) as MembershipWorkflow | null
+                        if (!row) break
+                        let lost = false
+                        const heartbeat = async () => {
+                            if (
+                                lost ||
+                                !(await call("workflowHeartbeat", {
+                                    operationId: row.id,
+                                    token: row.token,
+                                }))
+                            ) {
+                                lost = true
+                                throw new Error(
+                                    "Membership workflow lease lost"
+                                )
+                            }
+                        }
+                        await heartbeat()
+                        const stopHeartbeat = startOwnedInterval(
+                            heartbeat,
+                            30_000,
+                            () => {
+                                lost = true
+                            },
+                            false
+                        )
+                        try {
+                            await resumeMembershipWorkflow(
+                                client,
+                                row,
+                                heartbeat
+                            )
+                        } catch (error) {
+                            logWarn(
+                                "membership-recovery",
+                                "Interrupted workflow retained for reconciliation",
+                                { operationId: row.id, kind: row.kind, error }
+                            )
+                        } finally {
+                            await stopHeartbeat()
+                        }
+                        if (lost)
+                            throw new Error(
+                                "Membership workflow ownership lost"
+                            )
+                        await call("finishWorkflow", {
                             operationId: row.id,
                             token: row.token,
-                        }))
-                    ) {
-                        lost = true
-                        throw new Error("Membership workflow lease lost")
+                        })
                     }
                 }
-                await heartbeat()
-                const stopHeartbeat = startOwnedInterval(
-                    heartbeat,
-                    30_000,
-                    () => {
-                        lost = true
-                    },
-                    false
-                )
-                try {
-                    await resumeMembershipWorkflow(client, row, heartbeat)
-                } catch (error) {
-                    logWarn(
-                        "membership-recovery",
-                        "Interrupted workflow retained for reconciliation",
-                        { operationId: row.id, kind: row.kind, error }
-                    )
-                } finally {
-                    await stopHeartbeat()
-                }
-                if (lost) throw new Error("Membership workflow ownership lost")
-                await call("finishWorkflow", {
-                    operationId: row.id,
-                    token: row.token,
-                })
-            }
+            )
         },
         (error) =>
             logWarn("membership-recovery", "Workflow recovery pass failed", {
@@ -340,6 +358,6 @@ export function startMembershipWorkflowRecovery(client: Client) {
     )
     return () => {
         stopped = true
-        return stop()
+        return Promise.all([stop(), work.stop()])
     }
 }

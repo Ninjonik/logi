@@ -1,3 +1,4 @@
+import { WorkQueue } from "../runtime/work-queue"
 import { TaskOwner } from "../runtime/task-owner"
 import type { Client, Guild } from "discord.js"
 
@@ -149,6 +150,7 @@ export async function processSubmission(client: Client, item: Queued) {
 
 export function startApplicationWebSubmissionWorker(client: Client) {
     const tasks = new TaskOwner()
+    const work = new WorkQueue({ concurrency: 3 })
     let unsubscribe: (() => void) | undefined
     const processing = new Set<string>()
     const run = (items: readonly Queued[]) => {
@@ -157,7 +159,11 @@ export function startApplicationWebSubmissionWorker(client: Client) {
             if (processing.has(item.draftId)) continue
             processing.add(item.draftId)
             void tasks
-                .run(() => processSubmission(client, item))
+                .run(() =>
+                    work.run(`${item.guildId}:${item.draftId}`, () =>
+                        processSubmission(client, item)
+                    )
+                )
                 .catch((error) =>
                     logError("membership", "Web application failed", {
                         guildId: item.guildId,
@@ -186,6 +192,6 @@ export function startApplicationWebSubmissionWorker(client: Client) {
     }
     return () => {
         unsubscribe?.()
-        return tasks.stop()
+        return Promise.all([work.stop(), tasks.stop()])
     }
 }

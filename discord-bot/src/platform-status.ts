@@ -3,6 +3,7 @@ import type {
     MessageCreateOptions,
     MessageEditOptions,
 } from "discord.js"
+import { WorkQueue } from "./runtime/work-queue"
 
 import {
     nextServiceStates,
@@ -217,11 +218,13 @@ export function startPlatformStatusMonitor(
     client: Client,
     pass = () => syncPlatformStatus(client)
 ) {
+    const work = new WorkQueue({ concurrency: 1 })
     let running: Promise<void> | undefined
     let stopped = false
     const run = () => {
         if (stopped || running) return running
-        running = pass()
+        running = work
+            .run("platform-status", pass)
             .catch((error) =>
                 logError("platform-status", "Failed to sync platform status", {
                     error,
@@ -240,6 +243,6 @@ export function startPlatformStatusMonitor(
     return async () => {
         stopped = true
         clearInterval(timer)
-        await running
+        await Promise.all([work.stop(), running])
     }
 }

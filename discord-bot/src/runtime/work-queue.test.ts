@@ -77,6 +77,7 @@ test("bounded backlog, throwing reporters and stop never strand actual active wo
         queue.enqueue("c", async () => {}),
         false
     )
+    await tick() // The request has actually started before shutdown.
     let stopped = false
     const stop = queue.stop().then(() => {
         stopped = true

@@ -15,6 +15,19 @@ bot does not need to repeatedly scan empty queues. Live server panels still use
 timed refreshes where the external provider cannot push updates. These scheduling
 changes preserve permissions, recipient preferences and uncertain-send safeguards.
 
+## Responsiveness and recovery
+
+Commands, sign-ups, panels, notifications, membership automation and recovery work
+use bounded queues. Independent resources can progress together; updates to the
+same resource remain ordered. Repeated background refreshes combine into a current
+refresh. Waiting for a form does not occupy an execution slot. Interaction
+acknowledgments have a separate path so background work does not delay them.
+
+Discord rate limits or a slow operation on the same message can still delay its
+update. During a restart, the bot stops accepting work and drains started jobs;
+interrupted durable deliveries recover using their saved claims and receipts.
+An overloaded command can fail privately and may need to be retried.
+
 <Callout type="warning">
     Never put real tokens, secrets, or API keys in a wiki page, screenshot,
     ticket, Discord message, or Git commit. Use placeholders such as

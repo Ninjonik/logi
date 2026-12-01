@@ -1,3 +1,5 @@
+import { getFunctionName, type FunctionReference } from "convex/server"
+import { botWorkBudget } from "./runtime/work-budget"
 import { makeFunctionReference } from "convex/server"
 import { ConvexReactClient } from "convex/react"
 import WebSocket from "ws"
@@ -29,9 +31,31 @@ export const convex = new Proxy({} as ConvexReactClient, {
             property,
             receiver
         )
-        return typeof value === "function"
-            ? value.bind(getConvexClient())
-            : value
+        if (typeof value !== "function") return value
+        const bound = value.bind(getConvexClient())
+        if (
+            property === "mutation" ||
+            property === "query" ||
+            property === "action"
+        )
+            return (
+                reference: FunctionReference<"mutation" | "query" | "action">,
+                ...args: unknown[]
+            ) => {
+                const name = getFunctionName(reference)
+                if (
+                    /heartbeat|renew|:(?:acknowledge|finish|release|complete|retry)$/i.test(
+                        name
+                    )
+                )
+                    return botWorkBudget.run("control", () =>
+                        bound(reference, ...args)
+                    )
+                return botWorkBudget.run("background", () =>
+                    bound(reference, ...args)
+                )
+            }
+        return bound
     },
 })
 

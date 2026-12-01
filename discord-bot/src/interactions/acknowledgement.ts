@@ -13,6 +13,7 @@ import {
     type ButtonInteraction,
     type Message,
 } from "discord.js"
+import { awaitHumanInput } from "../runtime/work-budget"
 import { randomUUID } from "node:crypto"
 
 import { getInteractionAcknowledgementMessages } from "../../../src/lib/clan-language/interaction-acknowledgement"
@@ -356,13 +357,17 @@ export function protectInteraction<T extends Interaction>(
                             })
                         const cancel = () => collector.stop("shutdown")
                         modalCollectors.add(cancel)
-                        const click =
-                            await new Promise<ButtonInteraction | null>(
-                                (resolve) => {
-                                    collector.once("collect", resolve)
-                                    collector.once("end", () => resolve(null))
-                                }
-                            ).finally(() => modalCollectors.delete(cancel))
+                        const click = await awaitHumanInput(
+                            () =>
+                                new Promise<ButtonInteraction | null>(
+                                    (resolve) => {
+                                        collector.once("collect", resolve)
+                                        collector.once("end", () =>
+                                            resolve(null)
+                                        )
+                                    }
+                                )
+                        ).finally(() => modalCollectors.delete(cancel))
                         pendingForms.delete(customId)
                         if (!click) {
                             await source.webhook.editMessage(message.id, {

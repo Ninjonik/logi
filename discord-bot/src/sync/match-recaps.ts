@@ -1,3 +1,5 @@
+import { botResourceOwnership } from "../runtime/keyed-ownership"
+import { WorkQueue, runWorkBatch } from "../runtime/work-queue"
 /**
  * The match recap DM (board L2 1.6): sent after a confirmed match to players
  * with a linked account who have not turned recaps off. The clan card in
@@ -171,6 +173,11 @@ export function buildMatchRecapView(input: {
 }
 
 export async function processMatchRecaps(client: Client, eventId: string) {
+    return botResourceOwnership.run(`recaps:${eventId}`, () =>
+        processOwnedRecaps(client, eventId)
+    )
+}
+async function processOwnedRecaps(client: Client, eventId: string) {
     const recaps = (await convex.query(references.getPendingMatchRecaps, {
         secret: env.internalSecret,
         eventId: eventId as never,
@@ -278,25 +285,31 @@ export async function processMatchRecaps(client: Client, eventId: string) {
 }
 
 export function startMatchRecapRecovery(client: Client) {
+    const work = new WorkQueue({ concurrency: 3 })
     let stopped = false
     const stop = startConvexWorkSignal(
         "recap",
         async () => {
             if (!client.isReady()) return
             const eventIds = (await deliveryCall("due", {})) as string[]
-            for (const eventId of eventIds) {
-                if (stopped) break
-                try {
-                    await processMatchRecaps(client, eventId)
-                } catch (error) {
-                    logWarn("match-recaps", "Recap recovery failed", {
-                        eventId,
-                        error,
-                    })
-                } finally {
-                    await deliveryCall("deferEvent", { eventId })
+            await runWorkBatch(
+                work,
+                eventIds,
+                (id) => id,
+                async (eventId) => {
+                    if (stopped) return
+                    try {
+                        await processMatchRecaps(client, eventId)
+                    } catch (error) {
+                        logWarn("match-recaps", "Recap recovery failed", {
+                            eventId,
+                            error,
+                        })
+                    } finally {
+                        await deliveryCall("deferEvent", { eventId })
+                    }
                 }
-            }
+            )
         },
         (error) =>
             logWarn("match-recaps", "Recap recovery pass failed", { error }),
@@ -304,6 +317,6 @@ export function startMatchRecapRecovery(client: Client) {
     )
     return () => {
         stopped = true
-        return stop()
+        return Promise.all([stop(), work.stop()])
     }
 }

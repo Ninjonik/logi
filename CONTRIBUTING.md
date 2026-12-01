@@ -207,3 +207,11 @@ Bot handlers should:
 - render Discord-specific output
 
 Do not embed general signup or roster rules directly in handlers if the dashboard or Convex layer also depends on them.
+
+## Discord scheduling changes
+
+Follow the [work scheduling contract](docs/discord-work-scheduling.md) and update
+its feature coverage ledger for new entrypoints. Test unrelated-resource progress,
+same-resource ordering, saturated nested queue handoffs, cancellation before claims,
+and actual I/O draining where applicable. Use fake Discord/Convex ports. Preserve
+durable receipts and fencing; a process-local queue does not replace them.

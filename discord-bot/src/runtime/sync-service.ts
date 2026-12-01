@@ -1,6 +1,7 @@
 import { syncRegistrationSnapshot } from "../events/registration-summary"
 import { processAttendanceReminders } from "../sync/attendance-reminders"
 import type { DurableDelivery } from "./durable-delivery"
+import { botWorkBudget } from "./work-budget"
 import { TaskOwner } from "./task-owner"
 import type { Client } from "discord.js"
 
@@ -73,6 +74,7 @@ export class DiscordSyncService {
 
     private readonly cards = new WorkQueue({
         concurrency: 2,
+        lane: "realtime",
         onError: (error) =>
             logError("sync-service", "Announcement refresh failed", { error }),
     })
@@ -198,13 +200,16 @@ export class DiscordSyncService {
     ): Promise<void> {
         if (this.tasks.stopped)
             return Promise.reject(new Error("Sync is stopping"))
-        return new Promise((resolve, reject) => {
-            const work = this.scheduledWork.get(eventId) ?? []
-            work.push({ kind, delivery, dueAt, resolve, reject })
-            this.scheduledWork.set(eventId, work)
-            this.queueEventSync(eventId)
-            this.triggerInteractiveFlush()
-        })
+        return botWorkBudget.suspend(
+            () =>
+                new Promise<void>((resolve, reject) => {
+                    const work = this.scheduledWork.get(eventId) ?? []
+                    work.push({ kind, delivery, dueAt, resolve, reject })
+                    this.scheduledWork.set(eventId, work)
+                    this.queueEventSync(eventId)
+                    this.triggerInteractiveFlush()
+                })
+        )
     }
 
     stop() {
@@ -275,16 +280,19 @@ export class DiscordSyncService {
         if (!this.guildCache.get(guildId)?.config)
             throw new Error("Workspace configuration not loaded yet.")
         if (this.tasks.stopped) throw new Error("Sync is stopping")
-        return new Promise<void>((resolve, reject) => {
-            const requests = this.calendarRequests.get(guildId) ?? []
-            requests.push({ resolve, reject })
-            this.calendarRequests.set(guildId, requests)
-            if (!this.queueCalendar(guildId)) {
-                this.calendarRequests.delete(guildId)
-                for (const request of requests)
-                    request.reject(new Error("Calendar queue is full"))
-            }
-        })
+        return botWorkBudget.suspend(
+            () =>
+                new Promise<void>((resolve, reject) => {
+                    const requests = this.calendarRequests.get(guildId) ?? []
+                    requests.push({ resolve, reject })
+                    this.calendarRequests.set(guildId, requests)
+                    if (!this.queueCalendar(guildId)) {
+                        this.calendarRequests.delete(guildId)
+                        for (const request of requests)
+                            request.reject(new Error("Calendar queue is full"))
+                    }
+                })
+        )
     }
 
     getGuildConfig(guildId: string) {
@@ -442,6 +450,7 @@ export class DiscordSyncService {
         } finally {
             this.isFlushing = false
             logInfo("sync-service", "Sync queue status", {
+                budget: botWorkBudget.snapshot(),
                 cards: this.cards.snapshot(),
                 events: this.events.snapshot(),
                 guilds: this.guilds.snapshot(),

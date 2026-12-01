@@ -16,6 +16,7 @@ import {
     ANNOUNCEMENT_MIGRATIONS_PER_MINUTE,
 } from "../../../src/domain/events/announcement-migration"
 import { announcementReferences } from "./announcement-sync"
+import { WorkQueue } from "../runtime/work-queue"
 import { TaskOwner } from "../runtime/task-owner"
 import { logInfo, logWarn } from "../log"
 import { env } from "../environment"
@@ -145,7 +146,8 @@ export function startAnnouncementMigration(
     } = {}
 ) {
     const tasks = new TaskOwner()
-    const run = () => tasks.run(tick)
+    const work = new WorkQueue({ concurrency: 1 })
+    const run = () => tasks.run(() => work.run("announcement-migration", tick))
     const attempts = new Map<string, number>()
     const timers = overrides.timers ?? defaultTimers
     let timer: unknown
@@ -191,6 +193,6 @@ export function startAnnouncementMigration(
     return () => {
         stopped = true
         if (timer !== undefined) timers.cancel(timer)
-        return tasks.stop()
+        return Promise.all([work.stop(), tasks.stop()]).then(() => {})
     }
 }

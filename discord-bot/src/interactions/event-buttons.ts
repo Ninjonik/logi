@@ -17,6 +17,7 @@ import {
     escapeMarkdownText,
 } from "../../../src/domain/discord-messages/message-view"
 import { getRankedSignupMessages } from "../../../src/lib/clan-language/ranked-signup"
+import { awaitHumanInput } from "../runtime/work-budget"
 import { randomUUID } from "node:crypto"
 
 import {
@@ -706,14 +707,16 @@ export async function handleEventButtonInteraction(
                         )
                     )
             )
-            modalReply = await interaction
-                .awaitModalSubmit({
-                    time: 300_000,
-                    filter: (submit) =>
-                        submit.customId === customId &&
-                        submit.user.id === interaction.user.id,
-                })
-                .catch(() => undefined)
+            modalReply = await awaitHumanInput(() =>
+                interaction
+                    .awaitModalSubmit({
+                        time: 300_000,
+                        filter: (submit) =>
+                            submit.customId === customId &&
+                            submit.user.id === interaction.user.id,
+                    })
+                    .catch(() => undefined)
+            )
             if (!modalReply) return
             lateSignupReason = modalReply.fields
                 .getTextInputValue("reason")
