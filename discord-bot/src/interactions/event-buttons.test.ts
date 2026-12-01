@@ -43,6 +43,8 @@ test("ranked Discord draft adds, reorders, removes and saves only on request", a
     t.mock.method(ConvexReactClient.prototype, "query", async () => context)
     let activeClick: ButtonInteraction | StringSelectMenuInteraction
     const mutations: Array<{ group: string; signupPreferences?: string[] }> = []
+    let queuedSaves = 0
+    let repliesBeforeSave = 0
     t.mock.method(
         ConvexReactClient.prototype,
         "mutation",
@@ -55,15 +57,23 @@ test("ranked Discord draft adds, reorders, removes and saves only on request", a
                 true,
                 "acknowledge before saving"
             )
+            repliesBeforeSave = replies.length
             mutations.push(args)
             return { appliedSignupLabel: args.group, removed: false }
         }
     )
-    t.mock.method(
-        globalThis,
-        "fetch",
-        async () => new Response("{}", { status: 200 })
-    )
+    t.mock.method(globalThis, "fetch", async () => {
+        assert.equal(
+            queuedSaves,
+            mutations.length,
+            "queue redraw immediately after commit"
+        )
+        assert.ok(
+            replies.length > repliesBeforeSave,
+            "confirm the saved response before slow cache invalidation"
+        )
+        return new Response("{}", { status: 200 })
+    })
     const replies: unknown[] = []
     let privateCard = true
     let openedModal = false
@@ -122,7 +132,12 @@ test("ranked Discord draft adds, reorders, removes and saves only on request", a
         } as unknown as ButtonInteraction | StringSelectMenuInteraction
         return activeClick
     }
-    const options = { enqueueEventSync: () => {}, triggerPollSoon: () => {} }
+    const options = {
+        enqueueEventSync: () => {
+            queuedSaves++
+        },
+        triggerPollSoon: () => {},
+    }
     // First signup is durable immediately, including primary/secondary fallback.
     context.assignments = [
         { userId, primaryGroupId: "inf", secondaryGroupIds: ["tank"] },

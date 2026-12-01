@@ -428,3 +428,34 @@ are released before retrying; scheduled dispatch and announcement migration star
 only after the guild snapshot and event index are ready. Shutdown cancels a pending
 retry and drains an active read. Persistent failures remain visible as
 `Sync startup failed; retrying` warnings in the `sync-service` logs.
+
+## Sync queues and interaction latency
+
+Signup mutations queue the announcement refresh immediately after commit and send
+confirmation before dashboard cache invalidation or signup-thread membership work.
+The runtime has separate bounded lanes: two announcement refreshes, two event
+jobs, two guild-maintenance jobs, and one calendar refresh. Interactive work takes
+the next free announcement/event slot ahead of queued background work. Jobs for
+the same event or guild coalesce and never overlap within their lane; changes
+received during an active job retain one follow-up pass. Active Discord operations
+are never abandoned or preempted to admit a newer job.
+
+Full-guild sync queues individual event IDs instead of carrying event snapshots
+through membership, role or panel maintenance. Event workers load their current
+context when they start. Announcement refreshes from both lanes share per-event
+message ownership and read again after acquiring it. Outer event-state saves
+resolve the current publication binding under that ownership, so they cannot
+restore a binding superseded by a card refresh. Fast refreshes only edit existing
+cards; creation and provisioning remain in event sync. Existing publication
+leases, fencing, hashes, ping receipts and uncertain-send reconciliation remain
+in force. This is Discord delivery behavior; dashboard and v1 signup commands and
+contracts are unchanged.
+
+Announcement failures get up to four additional attempts with exponential backoff;
+each attempt reloads state and uses the publication journal. New changes supersede
+pending retries. Calendar requests keep their own completion/error promises even
+when coalesced with background updates. Shutdown cancels pending work/retry timers,
+rejects unstarted durable dispatches and explicit calendar requests, and drains
+all active lanes. `Sync queue status` logs report active/pending counts and
+aggregate wait/run times without message contents. Persistent Discord rate limits
+or a slow operation on the same message can still delay a refresh.

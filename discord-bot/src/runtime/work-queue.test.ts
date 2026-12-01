@@ -147,3 +147,34 @@ test("mapConcurrent waits for other active I/O after a failure and preserves suc
         [6, 4, 2]
     )
 })
+
+test("interactive work takes the next free slot ahead of queued maintenance and cannot be demoted by coalescing", async () => {
+    const queue = new WorkQueue({ concurrency: 1 })
+    const first = held(),
+        calls: string[] = []
+    queue.enqueue("active", async () => {
+        await first.promise
+    })
+    queue.enqueue("background", async () => {
+        calls.push("background")
+    })
+    queue.enqueue(
+        "click",
+        async () => {
+            calls.push("old-click")
+        },
+        "event",
+        1
+    )
+    queue.enqueue(
+        "click",
+        async () => {
+            calls.push("latest-click")
+        },
+        "event",
+        0
+    )
+    first.release()
+    await queue.drain()
+    assert.deepEqual(calls, ["latest-click", "background"])
+})
