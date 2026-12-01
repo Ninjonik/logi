@@ -593,3 +593,18 @@ synchronization retries automatically. Scheduled announcements wait until the
 bot has loaded its configuration and event list. An online bot indicator alone
 does not mean event synchronization is ready; persistent startup failures appear
 in the administrator's bot logs.
+
+### Updating signup cards
+
+Discord signup and **Not attending** changes are saved before the bot queues their
+announcement-card refresh. The bot confirms the save before updating dashboard
+caches or discussion-thread membership. Card refreshes have separate capacity from
+background membership, role, forum and calendar synchronization, so those jobs do
+not hold up the signup card. Repeated changes are combined into the latest state;
+a change arriving during an update receives a follow-up refresh.
+
+A saved response can briefly precede its appearance on the public card. Discord
+rate limits, temporary failures, or an update already running on that same message
+can still delay it. Temporary card failures retry automatically; a persistent
+failure appears in the administrator's bot logs. These delivery changes do not
+change signup eligibility, attendance rules, or the integration API.

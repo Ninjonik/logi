@@ -6,7 +6,13 @@
  * few per minute and without a ping (L1-B20).
  */
 
-import type { AttachmentBuilder, Client, Guild, TextChannel } from "discord.js"
+import type {
+    AttachmentBuilder,
+    Client,
+    Guild,
+    TextChannel,
+    NewsChannel,
+} from "discord.js"
 import type { MatchImageInput } from "../../../src/domain/events/match-image"
 import { makeFunctionReference } from "convex/server"
 import { matchImageAttachment } from "./match-image"
@@ -150,7 +156,7 @@ export async function syncAnnouncement(input: {
     roster: Roster | undefined
     state: SyncState | undefined
     messageId?: string
-    channel: TextChannel
+    channel: TextChannel | NewsChannel
     forumChannelId?: string
     /** The roster card's own channel in split mode. */
     rosterChannelId?: string | null
@@ -158,6 +164,7 @@ export async function syncAnnouncement(input: {
     rosterImage?: { attachment: AttachmentBuilder; mediaUrl: string }
     factionEmoji?: PanelFactionEmoji
     now?: Date
+    allowCreate?: boolean
 }): Promise<string | undefined> {
     const { client, guild, payload, event, state } = input
     const messageId = input.messageId ?? state?.announcementMessageId
@@ -221,7 +228,10 @@ export async function syncAnnouncement(input: {
     const result = await publishManagedMessage(client, {
         guildId: guild.id,
         key: `event:${event.id}:announcement`,
-        allowCreate: cardState !== "played" && cardState !== "cancelled",
+        allowCreate:
+            input.allowCreate !== false &&
+            cardState !== "played" &&
+            cardState !== "cancelled",
         revision: announcementRevision(
             event.updatedAt,
             payload.config.updatedAt,

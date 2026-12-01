@@ -771,21 +771,6 @@ export async function handleEventButtonInteraction(
             fullGroup?: string
         } | null
         if (!result) return
-        await revalidateAppData({
-            type: "event-changed",
-            serverId: context.event.guildId,
-            eventId,
-        })
-
-        if (context.event.createSignupThread) {
-            await syncSignupThreadMember({
-                guild,
-                threadId: context.syncState?.signupThreadId,
-                userId: interaction.user.id,
-                attending: result.appliedSignupLabel !== SIGNUP_NOT_ATTENDING,
-            })
-        }
-
         options.enqueueEventSync(eventId)
         options.triggerPollSoon()
         logInfo("interaction", "Queued event sync after signup change", {
@@ -794,46 +779,67 @@ export async function handleEventButtonInteraction(
             guildId: context.event.guildId,
         })
 
-        const reply = replyContext(context)
-        const max = result.fullGroup
-            ? capOf(context, result.fullGroup)
-            : undefined
-        const view =
-            result.appliedSignupLabel === SIGNUP_NOT_ATTENDING
-                ? declineSavedView(reply)
-                : result.fullGroup && max !== undefined
-                  ? signupFullGroupView({
-                        ...reply,
-                        group: result.fullGroup,
-                        count: max,
-                        max,
-                    })
-                  : signupSavedView({
-                        ...reply,
-                        group: result.fullGroup
-                            ? null
-                            : groupNameOf(context, result.appliedSignupLabel),
-                    })
-        if (modalReply)
-            await modalReply.editReply({
-                content: getEventMessages(context.config.defaultLanguage)
-                    .lateSignup.saved,
-            })
-        else {
-            if (
-                ranked?.choices.length &&
-                result.appliedSignupLabel !== SIGNUP_NOT_ATTENDING
-            )
-                view.blocks.unshift({
-                    kind: "text",
-                    markdown: ranked.choices
-                        .map(
-                            (name, index) =>
-                                `${index + 1}. ${escapeMarkdownText(name)}`
-                        )
-                        .join("\n"),
+        try {
+            const reply = replyContext(context)
+            const max = result.fullGroup
+                ? capOf(context, result.fullGroup)
+                : undefined
+            const view =
+                result.appliedSignupLabel === SIGNUP_NOT_ATTENDING
+                    ? declineSavedView(reply)
+                    : result.fullGroup && max !== undefined
+                      ? signupFullGroupView({
+                            ...reply,
+                            group: result.fullGroup,
+                            count: max,
+                            max,
+                        })
+                      : signupSavedView({
+                            ...reply,
+                            group: result.fullGroup
+                                ? null
+                                : groupNameOf(
+                                      context,
+                                      result.appliedSignupLabel
+                                  ),
+                        })
+            if (modalReply)
+                await modalReply.editReply({
+                    content: getEventMessages(context.config.defaultLanguage)
+                        .lateSignup.saved,
                 })
-            await replyToClicker(interaction, view, kit)
+            else {
+                if (
+                    ranked?.choices.length &&
+                    result.appliedSignupLabel !== SIGNUP_NOT_ATTENDING
+                )
+                    view.blocks.unshift({
+                        kind: "text",
+                        markdown: ranked.choices
+                            .map(
+                                (name, index) =>
+                                    `${index + 1}. ${escapeMarkdownText(name)}`
+                            )
+                            .join("\n"),
+                    })
+                await replyToClicker(interaction, view, kit)
+            }
+        } finally {
+            await revalidateAppData({
+                type: "event-changed",
+                serverId: context.event.guildId,
+                eventId,
+            })
+
+            if (context.event.createSignupThread) {
+                await syncSignupThreadMember({
+                    guild,
+                    threadId: context.syncState?.signupThreadId,
+                    userId: interaction.user.id,
+                    attending:
+                        result.appliedSignupLabel !== SIGNUP_NOT_ATTENDING,
+                })
+            }
         }
     } finally {
         releaseLock?.()

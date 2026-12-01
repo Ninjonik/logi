@@ -19,7 +19,7 @@ export async function syncGuildPayload(
     client: Client,
     queuedEventIds: Set<string>,
     payload: SyncPayload,
-    mode: "full" | "events_only" = "full",
+    mode: "full" | "events_only" | "guild_only" = "full",
     attendanceReminderEventIds = new Set<string>(),
     strict = false
 ) {
@@ -31,10 +31,11 @@ export async function syncGuildPayload(
         mode,
     })
 
-    await runGuildSyncStep(client, "registration summary", payload, () =>
-        syncRegistrationSnapshot(client, payload, mode === "full")
-    )
-    if (mode === "full") {
+    if (mode !== "guild_only")
+        await runGuildSyncStep(client, "registration summary", payload, () =>
+            syncRegistrationSnapshot(client, payload, mode === "full")
+        )
+    if (mode !== "events_only") {
         await runGuildSyncStep(client, "managed member roles", payload, () =>
             syncManagedMemberRoles(client, payload.config.guildId)
         )
@@ -53,15 +54,17 @@ export async function syncGuildPayload(
         await runGuildSyncStep(client, "membership panel sync", payload, () =>
             syncMembershipPanel(client, payload)
         )
-        await runGuildSyncStep(client, "calendar panel sync", payload, () =>
-            syncCalendarPanel(client, payload)
-        )
+        if (mode === "full")
+            await runGuildSyncStep(client, "calendar panel sync", payload, () =>
+                syncCalendarPanel(client, payload)
+            )
     }
 
-    await syncPayloadEvents(client, queuedEventIds, payload, {
-        syncRoles: true,
-        strict,
-    })
+    if (mode !== "guild_only")
+        await syncPayloadEvents(client, queuedEventIds, payload, {
+            syncRoles: true,
+            strict,
+        })
 
     // Event lifecycle and message changes are user-visible state. Never hold them
     // behind potentially slow direct-message delivery.

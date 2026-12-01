@@ -1,3 +1,4 @@
+import { syncRegistrationSnapshot } from "../events/registration-summary"
 import { processAttendanceReminders } from "../sync/attendance-reminders"
 import type { DurableDelivery } from "./durable-delivery"
 import { TaskOwner } from "./task-owner"
@@ -9,6 +10,7 @@ import {
     getChangedEventIds,
 } from "../../../src/application/discord-sync/payload-builder"
 import type { EventSyncContext, EventSyncIndex, SyncPayload } from "../types"
+import { refreshEventAnnouncement } from "../events/refresh-announcement"
 import { processSignupReminders } from "../sync/signup-reminders"
 import { isHistoricalConcludedEvent } from "../sync/relevance"
 import { processMatchRecaps } from "../sync/match-recaps"
@@ -20,6 +22,7 @@ import { syncCalendarPanel } from "../sync/panels"
 import { convex, references } from "../convex"
 import { mapConcurrent } from "./work-queue"
 import { syncGuildPayload } from "../sync"
+import { WorkQueue } from "./work-queue"
 import { env } from "../environment"
 
 import {
@@ -51,21 +54,45 @@ type ScheduledWork = {
 }
 export class DiscordSyncService {
     private readonly scheduledWork = new Map<string, ScheduledWork[]>()
+    private readonly calendarRequests = new Map<
+        string,
+        Array<{ resolve(): void; reject(error: unknown): void }>
+    >()
     private readonly tasks = new TaskOwner()
     private readonly queuedEventIds = new Set<string>()
+    private readonly interactiveEventIds = new Set<string>()
     private readonly queuedAttendanceReminderEventIds = new Set<string>()
     private readonly queuedSignupReminderEventIds = new Set<string>()
     private readonly queuedGuildIds = new Set<string>()
+    private readonly queuedCalendarGuildIds = new Set<string>()
     private readonly guildCache = new GuildCache()
     private readonly eventIndexById = new Map<string, EventIndexRecord>()
     private readonly eventIdsByGuild = new Map<string, string[]>()
     private readonly rosterIndexByEventId = new Map<string, RosterIndexRecord>()
     private readonly eventSignatureById = new Map<string, string>()
 
+    private readonly cards = new WorkQueue({
+        concurrency: 2,
+        onError: (error) =>
+            logError("sync-service", "Announcement refresh failed", { error }),
+    })
+    private readonly events = new WorkQueue({ concurrency: 2 })
+    private readonly guilds = new WorkQueue({ concurrency: 2 })
+    private readonly calendars = new WorkQueue({
+        concurrency: 1,
+        onError: (error) =>
+            logError("sync-service", "Calendar sync failed", { error }),
+    })
+    private readonly cardRetries = new Map<
+        string,
+        { timer: ReturnType<typeof setTimeout>; attempt: number }
+    >()
+
     private eventIndexUnsubscribe?: () => void
     private flushTimer?: ReturnType<typeof setTimeout>
     private flushDueAt?: number
     private isFlushing = false
+    private flushing?: Promise<void>
     private fullResyncRequested = false
     private starting?: Promise<void | undefined>
     private cancelStartupRetry?: () => void
@@ -186,6 +213,20 @@ export class DiscordSyncService {
             for (const item of work)
                 item.reject(new Error("Sync stopped before dispatch started"))
         this.scheduledWork.clear()
+        for (const requests of this.calendarRequests.values())
+            for (const request of requests)
+                request.reject(
+                    new Error("Sync stopped before calendar refresh")
+                )
+        this.calendarRequests.clear()
+        for (const retry of this.cardRetries.values()) clearTimeout(retry.timer)
+        this.cardRetries.clear()
+        const drains = [
+            this.cards.stop(),
+            this.events.stop(),
+            this.guilds.stop(),
+            this.calendars.stop(),
+        ]
         this.eventIndexUnsubscribe?.()
         this.guildCache.stop()
         if (this.flushTimer) {
@@ -193,12 +234,17 @@ export class DiscordSyncService {
             this.flushTimer = undefined
             this.flushDueAt = undefined
         }
-        return this.tasks.stop()
+        return Promise.all([...drains, this.tasks.stop()]).then(() => {})
     }
 
-    queueEventSync(eventId: string) {
+    queueEventSync(eventId: string, interactive = true) {
         if (this.tasks.stopped) return
         this.queuedEventIds.add(eventId)
+        if (interactive) this.interactiveEventIds.add(eventId)
+        const retry = this.cardRetries.get(eventId)
+        if (retry) clearTimeout(retry.timer)
+        this.cardRetries.delete(eventId)
+        this.queueCard(eventId, 0, interactive ? 1 : 0)
         logInfo("sync-service", "Queued event sync", {
             eventId,
             queuedEvents: this.queuedEventIds.size,
@@ -228,7 +274,17 @@ export class DiscordSyncService {
     async refreshCalendar(guildId: string) {
         if (!this.guildCache.get(guildId)?.config)
             throw new Error("Workspace configuration not loaded yet.")
-        await this.syncGuildCalendar(guildId, true)
+        if (this.tasks.stopped) throw new Error("Sync is stopping")
+        return new Promise<void>((resolve, reject) => {
+            const requests = this.calendarRequests.get(guildId) ?? []
+            requests.push({ resolve, reject })
+            this.calendarRequests.set(guildId, requests)
+            if (!this.queueCalendar(guildId)) {
+                this.calendarRequests.delete(guildId)
+                for (const request of requests)
+                    request.reject(new Error("Calendar queue is full"))
+            }
+        })
     }
 
     getGuildConfig(guildId: string) {
@@ -301,6 +357,8 @@ export class DiscordSyncService {
         this.flushTimer = setTimeout(() => {
             this.flushTimer = undefined
             this.flushDueAt = undefined
+            this.admit()
+            if (this.flushing) return
             void this.tasks
                 .run(() => this.flush())
                 .catch((error) => {
@@ -311,162 +369,200 @@ export class DiscordSyncService {
         }, delayMs)
     }
 
-    private async flush() {
-        if (this.isFlushing) {
-            // The active flush drains the live queues in its loop. Scheduling another
-            // timer here only creates an endless 500ms warning loop while a Discord
-            // request is slow; it cannot make the queued work run sooner.
-            logInfo("sync-service", "Flush request coalesced into active flush")
-            return
+    /** Admission never waits for the current drain or for network operations. */
+    private admit() {
+        if (this.tasks.stopped) return
+        if (this.fullResyncRequested) {
+            this.fullResyncRequested = false
+            for (const guildId of this.guildCache.getAllGuildIds()) {
+                const runtime = this.guildCache.get(guildId)
+                if (runtime && hasConfiguredClanDiscordTarget(runtime))
+                    this.queuedGuildIds.add(guildId)
+            }
         }
-
-        this.isFlushing = true
-        logInfo("sync-service", "Flush started", {
-            queuedGuilds: this.queuedGuildIds.size,
-            queuedEvents: this.queuedEventIds.size,
-            fullResyncRequested: this.fullResyncRequested,
-        })
-
-        try {
-            while (
-                !this.tasks.stopped &&
-                (this.fullResyncRequested ||
-                    this.queuedGuildIds.size > 0 ||
-                    this.queuedEventIds.size > 0)
-            ) {
-                if (this.fullResyncRequested) {
-                    this.fullResyncRequested = false
-                    for (const guildId of this.guildCache.getAllGuildIds()) {
-                        const runtime = this.guildCache.get(guildId)
-                        if (
-                            runtime &&
-                            hasConfiguredClanDiscordTarget(runtime)
-                        ) {
-                            this.queuedGuildIds.add(guildId)
-                        }
-                    }
-                    logInfo(
-                        "sync-service",
-                        "Expanded full resync into guild queue",
-                        {
-                            queuedGuilds: this.queuedGuildIds.size,
-                        }
-                    )
-                }
-
-                // Take ownership of this cycle's work before awaiting any Discord calls.
-                // Work enqueued while the cycle is running remains in the live set for the
-                // next loop instead of being erased after the older snapshot completes.
-                const scheduledForCycle = new Map(this.scheduledWork)
-                this.scheduledWork.clear()
-                const queuedEventIdsForCycle = new Set(this.queuedEventIds)
-                this.queuedEventIds.clear()
-                const queuedAttendanceReminderEventIdsForCycle = new Set(
-                    this.queuedAttendanceReminderEventIds
-                )
-                this.queuedAttendanceReminderEventIds.clear()
-                const queuedSignupReminderEventIdsForCycle = new Set(
-                    this.queuedSignupReminderEventIds
-                )
-                this.queuedSignupReminderEventIds.clear()
-                const guildIds = [...this.queuedGuildIds]
-                this.queuedGuildIds.clear()
-                if (guildIds.length > 0) {
-                    logInfo("sync-service", "Processing queued guilds", {
-                        guildIds,
-                        count: guildIds.length,
-                    })
-                }
-                for (const guildId of guildIds) {
+        for (const guildId of this.queuedGuildIds) {
+            if (
+                this.guilds.enqueue(guildId, async () => {
                     try {
-                        await this.syncGuild(guildId, queuedEventIdsForCycle)
+                        await this.syncGuild(guildId, new Set())
                     } catch (error) {
                         logError(
                             "sync-service",
                             "Discord bot guild sync failed",
-                            {
-                                guildId,
-                                error,
-                            }
+                            { guildId, error }
                         )
+                    } finally {
+                        this.schedulePending()
                     }
-                }
-
-                const eventIds = [...queuedEventIdsForCycle]
-                if (eventIds.length > 0) {
-                    logInfo("sync-service", "Processing queued events", {
-                        eventIds,
-                        count: eventIds.length,
-                    })
-                }
-                const calendarGuildIds = new Set<string>()
-                for (const eventId of eventIds) {
-                    let syncError: unknown
-                    let syncFailed = false
-                    try {
-                        const calendarGuildId = await this.syncEvent(
-                            eventId,
-                            queuedEventIdsForCycle,
-                            queuedAttendanceReminderEventIdsForCycle.has(
-                                eventId
-                            ),
-                            queuedSignupReminderEventIdsForCycle.has(eventId),
-                            scheduledForCycle.has(eventId)
-                        )
-                        if (calendarGuildId)
-                            calendarGuildIds.add(calendarGuildId)
-                    } catch (error) {
-                        syncFailed = true
-                        syncError = error
-                        logError(
-                            "sync-service",
-                            "Discord bot queued event sync failed",
-                            {
-                                eventId,
-                                error,
-                            }
-                        )
-                    }
-                    // Reminder eligibility comes from fresh event/roster reads,
-                    // not from successful announcement or thread publication.
-                    for (const work of scheduledForCycle.get(eventId) ?? []) {
-                        if (
-                            syncFailed &&
-                            work.kind !== "signup-reminder" &&
-                            work.kind !== "attendance-reminder"
-                        ) {
-                            work.reject(syncError)
-                            continue
-                        }
-                        try {
-                            await this.runScheduledReminders(
-                                eventId,
-                                work,
-                                syncFailed ? { error: syncError } : undefined
-                            )
-                            work.resolve()
-                        } catch (error) {
-                            work.reject(error)
-                        }
-                    }
-                }
-                // One changed event used to reload the entire guild calendar. Batch
-                // the request after event effects so its sync states remain fresh.
-                for (const guildId of calendarGuildIds) {
-                    try {
-                        await this.syncGuildCalendar(guildId)
-                    } catch (error) {
-                        logError("sync-service", "Calendar sync failed", {
-                            guildId,
-                            error,
-                        })
-                    }
-                }
+                })
+            )
+                this.queuedGuildIds.delete(guildId)
+        }
+        for (const eventId of this.queuedEventIds) {
+            if (
+                this.events.enqueue(
+                    eventId,
+                    () => this.processEvent(eventId),
+                    eventId,
+                    this.interactiveEventIds.has(eventId) ? 1 : 0
+                )
+            ) {
+                this.queuedEventIds.delete(eventId)
+                this.interactiveEventIds.delete(eventId)
             }
-            logInfo("sync-service", "Flush finished with no remaining work")
+        }
+    }
+
+    private flush(): Promise<void> {
+        if (this.tasks.stopped) return Promise.resolve()
+        this.admit()
+        return (this.flushing ??= this.drainQueues().finally(() => {
+            this.flushing = undefined
+        }))
+    }
+
+    private async drainQueues() {
+        this.isFlushing = true
+        try {
+            do {
+                this.admit()
+                await Promise.all([this.guilds.drain(), this.events.drain()])
+                for (const guildId of this.queuedCalendarGuildIds) {
+                    if (this.queueCalendar(guildId))
+                        this.queuedCalendarGuildIds.delete(guildId)
+                }
+                await this.calendars.drain()
+            } while (
+                !this.tasks.stopped &&
+                (this.fullResyncRequested ||
+                    this.queuedGuildIds.size ||
+                    this.queuedEventIds.size ||
+                    this.queuedCalendarGuildIds.size)
+            )
         } finally {
             this.isFlushing = false
+            logInfo("sync-service", "Sync queue status", {
+                cards: this.cards.snapshot(),
+                events: this.events.snapshot(),
+                guilds: this.guilds.snapshot(),
+                calendars: this.calendars.snapshot(),
+            })
         }
+    }
+
+    private schedulePending() {
+        if (this.queuedEventIds.size || this.queuedGuildIds.size)
+            this.scheduleFlush(0)
+    }
+
+    private queueCard(eventId: string, attempt = 0, priority: 0 | 1 = 1) {
+        if (this.tasks.stopped) return
+        if (
+            !this.cards.enqueue(
+                eventId,
+                async () => {
+                    try {
+                        const payload = await this.loadEventPayload(eventId)
+                        if (payload) await this.refreshCard(eventId, payload)
+                        const retry = this.cardRetries.get(eventId)
+                        if (retry) clearTimeout(retry.timer)
+                        this.cardRetries.delete(eventId)
+                    } catch (error) {
+                        logWarn(
+                            "sync-service",
+                            "Announcement refresh retained for retry",
+                            { eventId, attempt, error }
+                        )
+                        // A newer pending refresh supersedes this retry. Uncertain sends still
+                        // pass through the existing publication journal, never a raw resend.
+                        if (
+                            !this.tasks.stopped &&
+                            !this.cardRetries.has(eventId) &&
+                            attempt < 4
+                        ) {
+                            const timer = setTimeout(
+                                () => {
+                                    this.cardRetries.delete(eventId)
+                                    this.queueCard(eventId, attempt + 1)
+                                },
+                                Math.min(1000 * 2 ** attempt, 30_000)
+                            )
+                            timer.unref()
+                            this.cardRetries.set(eventId, { timer, attempt })
+                        }
+                    }
+                },
+                eventId,
+                priority
+            )
+        ) {
+            logWarn(
+                "sync-service",
+                "Announcement queue is full; retaining event sync",
+                { eventId }
+            )
+            this.queuedEventIds.add(eventId)
+        }
+    }
+
+    private async refreshCard(eventId: string, payload: SyncPayload) {
+        await refreshEventAnnouncement(this.client, payload, eventId, false)
+    }
+
+    private async processEvent(eventId: string) {
+        const scheduled = this.scheduledWork.get(eventId) ?? []
+        this.scheduledWork.delete(eventId)
+        const attendance = this.queuedAttendanceReminderEventIds.delete(eventId)
+        const signup = this.queuedSignupReminderEventIds.delete(eventId)
+        let failed: { error: unknown } | undefined
+        try {
+            const calendar = await this.syncEvent(
+                eventId,
+                new Set([eventId]),
+                attendance,
+                signup,
+                scheduled.length > 0
+            )
+            if (calendar) this.queuedCalendarGuildIds.add(calendar)
+            this.queueCard(eventId, 0, 0)
+        } catch (error) {
+            failed = { error }
+            logError("sync-service", "Discord bot queued event sync failed", {
+                eventId,
+                error,
+            })
+        }
+        for (const work of scheduled) {
+            if (
+                failed &&
+                work.kind !== "signup-reminder" &&
+                work.kind !== "attendance-reminder"
+            ) {
+                work.reject(failed.error)
+                continue
+            }
+            try {
+                await this.runScheduledReminders(eventId, work, failed)
+                work.resolve()
+            } catch (error) {
+                work.reject(error)
+            }
+        }
+        this.schedulePending()
+    }
+
+    private queueCalendar(guildId: string) {
+        return this.calendars.enqueue(guildId, async () => {
+            const requests = this.calendarRequests.get(guildId) ?? []
+            this.calendarRequests.delete(guildId)
+            try {
+                await this.syncGuildCalendar(guildId, requests.length > 0)
+                for (const request of requests) request.resolve()
+            } catch (error) {
+                for (const request of requests) request.reject(error)
+                throw error
+            }
+        })
     }
 
     private applyEventIndex(index: EventSyncIndex, initialLoad: boolean) {
@@ -486,7 +582,7 @@ export class DiscordSyncService {
                 !isHistoricalConcludedEvent(nextEventIndexById.get(eventId)!)
         )
         for (const eventId of queuedDueToIndexChanges) {
-            this.queuedEventIds.add(eventId)
+            this.queueEventSync(eventId, !initialLoad)
         }
 
         for (const [id, event] of this.eventIndexById)
@@ -545,18 +641,31 @@ export class DiscordSyncService {
             return
         }
 
-        const eventIds = this.eventIdsByGuild.get(guildId) ?? []
-        const contexts = await mapConcurrent(eventIds, 4, (eventId) =>
-            this.loadEventSyncContext(eventId)
+        // Never prefetch every event and carry that snapshot through slow guild work.
+        // All event effects enter the same keyed lane, regardless of their trigger.
+        for (const eventId of this.eventIdsByGuild.get(guildId) ?? [])
+            this.queueEventSync(eventId, false)
+        this.schedulePending()
+        const payload = buildGuildPayload(runtime, [])
+        await syncGuildPayload(
+            this.client,
+            queuedEventIds,
+            payload,
+            "guild_only"
         )
-        const payload = buildGuildPayload(runtime, contexts)
-        logInfo("sync-service", "Syncing guild payload", {
-            guildId,
-            eventCount: payload.events.length,
-            rosterCount: payload.rosters.length,
-            syncStateCount: payload.syncStates.length,
-        })
-        await syncGuildPayload(this.client, queuedEventIds, payload, "full")
+        this.queuedCalendarGuildIds.add(guildId)
+        // Rebuild/purge the summary from fresh contexts after maintenance. These
+        // snapshots are used only for the summary, never later event writes.
+        const contexts = await mapConcurrent(
+            this.eventIdsByGuild.get(guildId) ?? [],
+            4,
+            (eventId) => this.loadEventSyncContext(eventId)
+        )
+        await syncRegistrationSnapshot(
+            this.client,
+            buildGuildPayload(runtime, contexts),
+            true
+        )
     }
 
     private async syncEvent(

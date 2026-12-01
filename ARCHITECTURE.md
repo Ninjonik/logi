@@ -69,6 +69,13 @@ expires both tag aliases. Delivery checks HTTP status, bounds request duration,
 and retries temporary failures without reporting an already committed write as
 failed. Only roster boards and stratmaps use realtime updates.
 
+Discord synchronization uses separate bounded queues for announcement refreshes,
+event effects, guild maintenance and calendars. Interactive jobs have priority over
+queued background jobs. Event effects serialize per event; announcement writers
+in every lane share message ownership and reload state after acquiring it.
+Publication leases and fencing remain the cross-process authority. See the
+[bot runtime guide](discord-bot/README.md#sync-queues-and-interaction-latency).
+
 ## Identity and access
 
 Discord OAuth creates durable dashboard sessions in Convex. Session validation checks current identity, expiry, and revocation. Optional OIDC uses its own protocol routes and registered clients; bearer integration keys cannot create login sessions.

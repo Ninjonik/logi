@@ -1,4 +1,9 @@
-type Work = { group: string; run: () => Promise<void>; queuedAt: number }
+type Work = {
+    group: string
+    run: () => Promise<void>
+    queuedAt: number
+    priority: 0 | 1
+}
 
 /** Bounded, keyed work admission. Durable callers retry rejected admission on their next poll. */
 export class WorkQueue {
@@ -35,7 +40,12 @@ export class WorkQueue {
             throw new Error("Invalid work capacity.")
     }
 
-    enqueue(key: string, run: () => Promise<void>, group = key): boolean {
+    enqueue(
+        key: string,
+        run: () => Promise<void>,
+        group = key,
+        priority: 0 | 1 = 0
+    ): boolean {
         if (
             this.stopped ||
             (!this.pending.has(key) &&
@@ -50,6 +60,7 @@ export class WorkQueue {
             group,
             run,
             queuedAt: previous?.queuedAt ?? this.now(),
+            priority: previous?.priority === 1 ? 1 : priority,
         })
         this.pump()
         return true
@@ -66,9 +77,15 @@ export class WorkQueue {
                     !this.active.has(key) &&
                     ![...this.active.values()].includes(work.group)
             )
+            const priority = eligible.some(([, work]) => work.priority === 1)
+                ? 1
+                : 0
+            const admitted = eligible.filter(
+                ([, work]) => work.priority === priority
+            )
             const next =
-                eligible.find(([, work]) => work.group !== this.lastGroup) ??
-                eligible[0]
+                admitted.find(([, work]) => work.group !== this.lastGroup) ??
+                admitted[0]
             if (!next) break
             const [key, work] = next
             this.pending.delete(key)

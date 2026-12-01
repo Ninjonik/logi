@@ -1,4 +1,12 @@
 import {
+    refreshEventAnnouncement,
+    withCurrentAnnouncementBinding,
+} from "../events/refresh-announcement"
+import {
+    buildPublishedRosterImageAttachment,
+    RosterImageError,
+} from "../events/roster-image"
+import {
     ChannelType,
     type Client,
     type Guild,
@@ -38,10 +46,6 @@ import {
     debriefParticipantIds,
 } from "../../../src/domain/events/debrief"
 import { isRegistrationAnnouncementDue } from "../../../src/domain/events/registration-announcement"
-import {
-    loadAnnouncementContext,
-    syncAnnouncement,
-} from "../events/announcement-sync"
 import { eventInfoMessageRenderVersion } from "../../../src/domain/discord-sync/render-version"
 import {
     syncForumChannel,
@@ -52,8 +56,7 @@ import { isMessageEnabled } from "../../../src/domain/discord-messages/notificat
 import type { BotErrorSource } from "../../../src/domain/discord-messages/bot-errors"
 import { finishAnnouncementMigration } from "../events/announcement-migration"
 import type { EventRecord, Roster, SyncPayload, SyncState } from "../types"
-import { fetchRosterImageAttachment } from "./roster-image-attachment"
-import { buildRosterImageUrl, getRosterImageVersion } from "../utils"
+import { loadAnnouncementContext } from "../events/announcement-sync"
 import { applicationFactionEmoji } from "../runtime/faction-emoji"
 import { syncSquadVoiceChannels } from "../events/squad-voice"
 import { reportClanDiscordError } from "../error-reporting"
@@ -86,25 +89,11 @@ export class EventSyncStepError extends Error {
 
 /** The errors channel's source of a failed event sync. */
 export function eventSyncErrorSource(error: unknown): BotErrorSource {
-    return error instanceof EventSyncStepError ? error.source : "announcement"
-}
-
-async function buildPublishedRosterImageAttachment(
-    event: EventRecord,
-    roster: Roster
-) {
-    const publicUrl = new URL(
-        buildRosterImageUrl(
-            event.id,
-            getRosterImageVersion(event, roster.updatedAt)
-        )
-    )
-    const internalOrigin = new URL(env.internalAppSiteUrl)
-    const imageUrl = new URL(
-        `${publicUrl.pathname}${publicUrl.search}`,
-        internalOrigin
-    )
-    return fetchRosterImageAttachment(imageUrl, event.name)
+    return error instanceof EventSyncStepError
+        ? error.source
+        : error instanceof RosterImageError
+          ? "roster"
+          : "announcement"
 }
 
 async function retireEventMessage(
@@ -115,6 +104,10 @@ async function retireEventMessage(
     legacyChannelId?: string,
     legacyMessageId?: string
 ) {
+    if (kind === "announcement") {
+        await refreshEventAnnouncement(client, payload, event.id)
+        return
+    }
     await publishManagedMessage(client, {
         guildId: payload.config.guildId,
         key: `event:${event.id}:${kind}`,
@@ -416,7 +409,7 @@ async function syncEvent(
 
     // New events snapshot their routing; records created before this field was
     // introduced intentionally retain the central-setting fallback.
-    const announcementChannelId =
+    let announcementChannelId =
         event.announcementChannelId ?? payload.config.announcementsChannelId
     const eventInfoChannelId =
         event.eventInfoChannelId ?? payload.config.eventInfoChannelId
@@ -537,28 +530,6 @@ async function syncEvent(
         eventInfoMessageId = undefined
         await retireEventMessage(client, payload, event, "details")
     }
-    // Without a roster channel the announcement doubles as the roster card
-    // (L1-43, L1-B16). Discord's media gallery can be unreliable when it has
-    // to fetch a generated image from our public URL, so the PNG is uploaded
-    // with the message and Discord renders an attachment it already owns.
-    let rosterImageAttachment:
-        | Awaited<ReturnType<typeof buildPublishedRosterImageAttachment>>
-        | undefined
-    if (
-        event.kind === "match" &&
-        event.status !== "concluded" &&
-        roster?.published &&
-        roster.updatedAt
-    ) {
-        try {
-            rosterImageAttachment = await buildPublishedRosterImageAttachment(
-                event,
-                roster
-            )
-        } catch (error) {
-            throw new EventSyncStepError("roster", error)
-        }
-    }
     // One announcement card from the announcement to the result (L1-01).
     if (announcementChannelId && registrationMessageVisible) {
         if (
@@ -566,19 +537,11 @@ async function syncEvent(
             (registrationChannel.type === ChannelType.GuildText ||
                 registrationChannel.type === ChannelType.GuildAnnouncement)
         ) {
-            announcementMessageId = await syncAnnouncement({
+            announcementMessageId = await refreshEventAnnouncement(
                 client,
-                guild,
                 payload,
-                event,
-                roster,
-                state,
-                channel: registrationChannel as TextChannel,
-                forumChannelId,
-                rosterChannelId: null,
-                rosterImage: rosterImageAttachment,
-                factionEmoji: await applicationFactionEmoji(client),
-            })
+                event.id
+            )
         } else {
             logWarn(
                 "announcement",
@@ -768,20 +731,11 @@ async function syncEvent(
         (registrationChannel.type === ChannelType.GuildText ||
             registrationChannel.type === ChannelType.GuildAnnouncement)
     ) {
-        announcementMessageId = await syncAnnouncement({
+        announcementMessageId = await refreshEventAnnouncement(
             client,
-            guild,
             payload,
-            event,
-            roster,
-            state,
-            messageId: announcementMessageId,
-            channel: registrationChannel as TextChannel,
-            forumChannelId,
-            rosterChannelId: null,
-            rosterImage: rosterImageAttachment,
-            factionEmoji: await applicationFactionEmoji(client),
-        })
+            event.id
+        )
     }
 
     signupThreadId = await syncSignupThread({
@@ -864,37 +818,49 @@ async function syncEvent(
         )
     }
 
-    await convex.mutation(references.updateEventSyncState, {
-        secret: env.internalSecret,
-        eventId: event.id as never,
-        guildId: payload.config.guildId,
-        announcementChannelId: announcementMessageId
-            ? announcementChannelId
-            : undefined,
-        announcementMessageId,
-        eventInfoMessageId,
-        eventInfoMessageRenderVersion,
-        scheduledEventId,
-        scheduledEventStatus,
-        forumChannelId,
-        forumThreadId,
-        signupThreadId,
-        infoMessageId,
-        debriefMessageId,
-        topicMessageIds,
-        lastEventUpdatedAt:
-            event.debriefDestination === "results_thread" &&
-            event.createDebriefThread !== false &&
-            resultMessageId === null
-                ? undefined
-                : event.updatedAt,
-        lastRosterUpdatedAt: roster?.updatedAt,
-        lastConfigUpdatedAt: payload.config.updatedAt,
-        lastCalendarSyncVersion: getCalendarSyncVersion(event),
-        squadVoiceChannelIds,
-        resourceProtocol: 1,
-        lastSyncedAt: new Date().toISOString(),
-    })
+    await withCurrentAnnouncementBinding(
+        event.id,
+        payload.config.guildId,
+        async (binding) => {
+            if (binding) {
+                announcementMessageId = binding.announcementMessageId
+                announcementChannelId = binding.announcementChannelId
+            }
+            return convex.mutation(references.updateEventSyncState, {
+                secret: env.internalSecret,
+                eventId: event.id as never,
+                guildId: payload.config.guildId,
+                announcementChannelId: announcementMessageId
+                    ? announcementChannelId
+                    : undefined,
+                announcementMessageId,
+                ...(binding ?? {}),
+                eventInfoMessageId,
+                eventInfoMessageRenderVersion,
+                scheduledEventId,
+                scheduledEventStatus,
+                forumChannelId,
+                forumThreadId,
+                signupThreadId,
+                infoMessageId,
+                debriefMessageId,
+                topicMessageIds,
+                lastEventUpdatedAt:
+                    event.debriefDestination === "results_thread" &&
+                    event.createDebriefThread !== false &&
+                    resultMessageId === null
+                        ? undefined
+                        : event.updatedAt,
+                lastRosterUpdatedAt: roster?.updatedAt,
+                lastConfigUpdatedAt: payload.config.updatedAt,
+                lastCalendarSyncVersion: getCalendarSyncVersion(event),
+                squadVoiceChannelIds,
+                resourceProtocol: 1,
+                lastSyncedAt: new Date().toISOString(),
+            })
+        }
+    )
+
     rememberRegistration(
         payload,
         event,
